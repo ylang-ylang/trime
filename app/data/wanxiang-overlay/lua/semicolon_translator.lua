@@ -96,11 +96,15 @@ local DEFAULTS = {
     zh_en_enabled = true,
     zh_en_max_candidates = 5,
     zh_en_comment_max_meanings = 1,
+    zh_en_comment_max_cols = 24,
     en_expand_enabled = true,
     en_expand_max_candidates = 10,
     en_phonetic_enabled = true,
     en_comment_enabled = true,
-    en_comment_max_meanings = 3,
+    en_comment_max_meanings = 1,
+    en_comment_max_cols = 20,
+    en_comment_max_candidates = 2,
+    en_comment_total_max_cols = 32,
     en_comment_min_len = 2,
 }
 
@@ -241,6 +245,117 @@ local function utf8_offsets(s)
     return offsets, count
 end
 
+local function is_wide_codepoint(cp)
+    return (cp >= 0x1100 and cp <= 0x115F)
+        or (cp >= 0x2010 and cp <= 0x2027)
+        or (cp >= 0x2E80 and cp <= 0xA4CF)
+        or (cp >= 0xAC00 and cp <= 0xD7A3)
+        or (cp >= 0xF900 and cp <= 0xFAFF)
+        or (cp >= 0xFE10 and cp <= 0xFE19)
+        or (cp >= 0xFE30 and cp <= 0xFE6F)
+        or (cp >= 0xFF00 and cp <= 0xFF60)
+        or (cp >= 0xFFE0 and cp <= 0xFFE6)
+        or (cp >= 0x20000 and cp <= 0x3FFFF)
+end
+
+-- Approximate half-width display column count (ASCII=1, CJK/fullwidth=2).
+-- Conservative on wide punctuation so horizontal candidate bars never overflow.
+local function utf8_display_width(s)
+    if type(s) ~= "string" or s == "" then return 0 end
+    local i = 1
+    local n = #s
+    local w = 0
+    while i <= n do
+        local b1 = byte(s, i)
+        if b1 < 0x80 then
+            w = w + 1
+            i = i + 1
+        elseif b1 < 0xE0 then
+            if i + 1 > n then break end
+            w = w + 1
+            i = i + 2
+        elseif b1 <= 0xEF then
+            if i + 2 > n then break end
+            local b2, b3 = byte(s, i + 1), byte(s, i + 2)
+            local cp = (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80)
+            w = w + (is_wide_codepoint(cp) and 2 or 1)
+            i = i + 3
+        elseif b1 <= 0xF4 then
+            if i + 3 > n then break end
+            local b2, b3, b4 = byte(s, i + 1), byte(s, i + 2), byte(s, i + 3)
+            local cp = (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80)
+            w = w + (is_wide_codepoint(cp) and 2 or 1)
+            i = i + 4
+        else
+            w = w + 1
+            i = i + 1
+        end
+    end
+    return w
+end
+
+-- Truncate a UTF-8 string cleanly to at most max_cols display columns, appending '…'.
+local function truncate_utf8_cols(s, max_cols)
+    if type(s) ~= "string" or s == "" or not max_cols or max_cols <= 0 then
+        return ""
+    end
+    if utf8_display_width(s) <= max_cols then
+        return s
+    end
+    local ellipsis = "…"
+    local ellipsis_w = 2
+    if max_cols <= ellipsis_w then
+        return ellipsis
+    end
+    local limit = max_cols - ellipsis_w
+    local i = 1
+    local n = #s
+    local w = 0
+    local cut = 0
+    while i <= n do
+        local b1 = byte(s, i)
+        local step = 1
+        local cw = 1
+        if b1 < 0x80 then
+            step = 1
+            cw = 1
+        elseif b1 < 0xE0 then
+            step = 2
+            cw = 1
+        elseif b1 <= 0xEF then
+            step = 3
+            if i + 2 <= n then
+                local b2, b3 = byte(s, i + 1), byte(s, i + 2)
+                local cp = (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80)
+                cw = is_wide_codepoint(cp) and 2 or 1
+            end
+        elseif b1 <= 0xF4 then
+            step = 4
+            if i + 3 <= n then
+                local b2, b3, b4 = byte(s, i + 1), byte(s, i + 2), byte(s, i + 3)
+                local cp = (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80)
+                cw = is_wide_codepoint(cp) and 2 or 1
+            end
+        end
+        if i + step - 1 > n or w + cw > limit then
+            break
+        end
+        w = w + cw
+        cut = i + step - 1
+        i = i + step
+    end
+    if cut <= 0 then
+        return ellipsis
+    end
+    local prefix = sub(s, 1, cut)
+    prefix = gsub(prefix, "[%s/,;%.%(%[]+$", "")
+    prefix = gsub(prefix, "(、|；|，|（)+$", "")
+    if prefix == "" then
+        return ellipsis
+    end
+    return prefix .. ellipsis
+end
+
 local function is_attributive_particle(ch)
     return ch == "的" or ch == "地" or ch == "得"
 end
@@ -369,11 +484,15 @@ local function load_config(config)
     cfg.zh_en_enabled = read_bool(config, "semicolon_translator/zh_en_enabled", DEFAULTS.zh_en_enabled)
     cfg.zh_en_max_candidates = read_int(config, "semicolon_translator/zh_en_max_candidates", DEFAULTS.zh_en_max_candidates, 1, 20)
     cfg.zh_en_comment_max_meanings = read_int(config, "semicolon_translator/zh_en_comment_max_meanings", DEFAULTS.zh_en_comment_max_meanings, 0, 3)
+    cfg.zh_en_comment_max_cols = read_int(config, "semicolon_translator/zh_en_comment_max_cols", DEFAULTS.zh_en_comment_max_cols, 0, 120)
     cfg.en_expand_enabled = read_bool(config, "semicolon_translator/en_expand_enabled", DEFAULTS.en_expand_enabled)
     cfg.en_expand_max_candidates = read_int(config, "semicolon_translator/en_expand_max_candidates", DEFAULTS.en_expand_max_candidates, 1, 20)
     cfg.en_phonetic_enabled = read_bool(config, "semicolon_translator/en_phonetic_enabled", DEFAULTS.en_phonetic_enabled)
     cfg.en_comment_enabled = read_bool(config, "semicolon_translator/en_comment_enabled", DEFAULTS.en_comment_enabled)
     cfg.en_comment_max_meanings = read_int(config, "semicolon_translator/en_comment_max_meanings", DEFAULTS.en_comment_max_meanings, 1, 3)
+    cfg.en_comment_max_cols = read_int(config, "semicolon_translator/en_comment_max_cols", DEFAULTS.en_comment_max_cols, 0, 120)
+    cfg.en_comment_max_candidates = read_int(config, "semicolon_translator/en_comment_max_candidates", DEFAULTS.en_comment_max_candidates, 0, 20)
+    cfg.en_comment_total_max_cols = read_int(config, "semicolon_translator/en_comment_total_max_cols", DEFAULTS.en_comment_total_max_cols, 0, 400)
     cfg.en_comment_min_len = read_int(config, "semicolon_translator/en_comment_min_len", DEFAULTS.en_comment_min_len, 1, 10)
     return cfg
 end
@@ -684,17 +803,74 @@ function Dicts.format_meaning(m)
     return m.label .. " " .. m.translation
 end
 
-function Dicts.format_en_comment(entry, max_meanings)
+local function compact_single_meaning(text, budget)
+    if not text or text == "" then return "" end
+    if not budget or budget <= 0 or utf8_display_width(text) <= budget then
+        return text
+    end
+    -- Prefer cutting cleanly at '/' gloss boundaries before character-truncating.
+    local slash = find(text, "/", 1, true)
+    if slash then
+        local best = ""
+        local pos = 1
+        local len = #text
+        while pos <= len do
+            local next_slash = find(text, "/", pos, true)
+            local seg_end = next_slash and (next_slash - 1) or len
+            local cand = sub(text, 1, seg_end)
+            if utf8_display_width(cand) <= budget then
+                best = cand
+            else
+                break
+            end
+            if not next_slash then break end
+            pos = next_slash + 1
+        end
+        if best ~= "" then
+            return best
+        end
+        local first_gloss = sub(text, 1, slash - 1)
+        return truncate_utf8_cols(first_gloss, budget)
+    end
+    return truncate_utf8_cols(text, budget)
+end
+
+function Dicts.format_en_comment(entry, max_meanings, max_cols)
     if not entry or not entry.meanings or #entry.meanings == 0 then
         return ""
     end
     local lim = max_meanings or 3
     if lim <= 0 then return "" end
     local count = min(lim, #entry.meanings)
-    local parts = {}
-    for i = 1, count do
-        parts[i] = Dicts.format_meaning(entry.meanings[i])
+    local budget = (max_cols and max_cols > 0) and (max_cols - 2) or 0
+    if budget <= 0 then
+        local parts = {}
+        for i = 1, count do
+            parts[i] = Dicts.format_meaning(entry.meanings[i])
+        end
+        return "(" .. concat(parts, "；") .. ")"
     end
+
+    local parts = {}
+    local used = 0
+    local sep_w = 2 -- '；'
+    for i = 1, count do
+        local m = Dicts.format_meaning(entry.meanings[i])
+        if m ~= "" then
+            local mw = utf8_display_width(m)
+            local need = (i == 1) and mw or (used + sep_w + mw)
+            if need <= budget then
+                parts[#parts + 1] = m
+                used = need
+            else
+                if #parts == 0 then
+                    parts[1] = compact_single_meaning(m, budget)
+                end
+                break
+            end
+        end
+    end
+    if #parts == 0 then return "" end
     return "(" .. concat(parts, "；") .. ")"
 end
 
@@ -939,7 +1115,7 @@ function Core.build_zh_en_overlay(s, source, seg_start, seg_end, preedit, source
         if en_dict and cfg.zh_en_comment_max_meanings > 0 then
             local entry = Dicts.lookup_en_trans(en_dict, word)
             if entry then
-                comment = Dicts.format_en_comment(entry, cfg.zh_en_comment_max_meanings)
+                comment = Dicts.format_en_comment(entry, cfg.zh_en_comment_max_meanings, cfg.zh_en_comment_max_cols)
             end
         end
         if comment == "" then
@@ -1048,7 +1224,7 @@ function Core.build_en_expand_overlay(s, raw_source, seg_start, seg_end, preedit
             }
         end
     else
-        local full_meaning = trans and Dicts.format_en_comment(trans, cfg.en_comment_max_meanings) or ""
+        local full_meaning = trans and Dicts.format_en_comment(trans, 3, 48) or ""
         local cmt = (full_meaning ~= "") and ("(原词 · " .. sub(full_meaning, 2, -2) .. ")") or "(原词)"
         items[1] = {
             text = raw_source,
@@ -1099,7 +1275,7 @@ function Core.annotate_english_comment(s, text, existing_comment)
     if not entry or #entry.meanings == 0 then
         return nil
     end
-    local cmt = Dicts.format_en_comment(entry, cfg.en_comment_max_meanings)
+    local cmt = Dicts.format_en_comment(entry, cfg.en_comment_max_meanings, cfg.en_comment_max_cols)
     if cmt == "" then return nil end
     return cmt
 end
@@ -1483,15 +1659,29 @@ function F.func(input, env)
         return
     end
 
+    local annotated = 0
+    local total_comment_cols = 0
+    local max_cands = s.cfg.en_comment_max_candidates or 0
+    local total_max_cols = s.cfg.en_comment_total_max_cols or 0
+
     for cand in input:iter() do
         local out_cand = cand
-        local ok, cmt = pcall(Core.annotate_english_comment, s, cand.text, cand.comment)
-        if ok and cmt and cmt ~= "" then
-            pcall(function() cand.comment = cmt end)
-            if cand.comment ~= cmt and ShadowCandidate then
-                local ok_sh, sc = pcall(ShadowCandidate, cand, cand.type, cand.text, cmt, true)
-                if ok_sh and sc then
-                    out_cand = sc
+        if (max_cands <= 0 or annotated < max_cands)
+            and (total_max_cols <= 0 or total_comment_cols < total_max_cols)
+        then
+            local ok, cmt = pcall(Core.annotate_english_comment, s, cand.text, cand.comment)
+            if ok and cmt and cmt ~= "" then
+                local cmt_cols = utf8_display_width(cmt)
+                if total_max_cols <= 0 or annotated == 0 or (total_comment_cols + cmt_cols <= total_max_cols) then
+                    pcall(function() cand.comment = cmt end)
+                    if cand.comment ~= cmt and ShadowCandidate then
+                        local ok_sh, sc = pcall(ShadowCandidate, cand, cand.type, cand.text, cmt, true)
+                        if ok_sh and sc then
+                            out_cand = sc
+                        end
+                    end
+                    annotated = annotated + 1
+                    total_comment_cols = total_comment_cols + cmt_cols
                 end
             end
         end
@@ -1516,5 +1706,7 @@ return {
         is_ascii_english = is_ascii_english,
         contains_han = contains_han,
         utf8_offsets = utf8_offsets,
+        utf8_display_width = utf8_display_width,
+        truncate_utf8_cols = truncate_utf8_cols,
     },
 }

@@ -16,14 +16,59 @@ patch:
   translator/disable_user_dict_for_patterns:
     - "^[a-z]{1,2}$"
 
-  # 有候选菜单时用 Tab / Shift+Tab（兼容 X11/Wayland 的 ISO_Left_Tab 与 Shift+ISO_Left_Tab）上下切换候选，
-  # 追加到 key_binder/bindings 末尾覆盖万象默认将 Tab 绑定为 Control+Right（音节跳转）的行为；非组词态 100% 透传。
-  key_binder/bindings/+:
+  # 限制常规英文补全候选上限为 3（对齐原 fcitx5-chinese-addons 的 FuzzyEnglishMaxCandidates=3），
+  # 避免输入 computer/close/application 等英文词时吐出 5 个长补全词撑爆横向候选条
+  wanxiang_english/max_candidates: 3
+
+  # 彻底关闭常规中文候选的拼音/声调注释（保留错音提示 cuoyin、反查拆字注释与英文中译注释）：
+  # switches/@6 为 [raw_input, tone_display, full_pinyin] -> 默认原编码；
+  # switches/@9 为 [comment_off, tone_hint, toneless_hint] -> 默认注释关；
+  # super_comment/candidate_length: 0 即使开关被意外改动也不再给中文候选挂拼音注释。
+  switches/@6/reset: 0
+  switches/@9/reset: 0
+  super_comment/candidate_length: 0
+
+  # 显式收口 key_binder/bindings：
+  # 1) 移除与桌面快捷键冲突且极易误触的 Control+a(tone_hint)/Control+s(tone_display)/
+  #    Control+e(english_chinese)/Control+t(super_tips)/Control+g(charset_filter)；
+  # 2) 用 Tab / Shift+Tab（兼容 X11/Wayland 的 ISO_Left_Tab 与 Shift+ISO_Left_Tab）上下切换候选，
+  #    移除万象默认 Tab -> Control+Right 音节跳转；非组词态 100% 透传。
+  key_binder/bindings:
+    - {when: has_menu, accept: minus, send: Page_Up}
+    - {when: has_menu, accept: equal, send: Page_Down}
+    - {when: composing, accept: "Control+k", toggle: xxxxx}
+    - {when: composing, accept: KP_0, send: 0}
+    - {when: composing, accept: KP_1, send: 1}
+    - {when: composing, accept: KP_2, send: 2}
+    - {when: composing, accept: KP_3, send: 3}
+    - {when: composing, accept: KP_4, send: 4}
+    - {when: composing, accept: KP_5, send: 5}
+    - {when: composing, accept: KP_6, send: 6}
+    - {when: composing, accept: KP_7, send: 7}
+    - {when: composing, accept: KP_8, send: 8}
+    - {when: composing, accept: KP_9, send: 9}
+    - {when: composing, accept: KP_Decimal, send: period}
+    - {when: composing, accept: KP_Multiply, send: asterisk}
+    - {when: composing, accept: KP_Add, send: plus}
+    - {when: composing, accept: KP_Subtract, send: minus}
+    - {when: composing, accept: KP_Divide, send: slash}
+    - {when: composing, accept: KP_Enter, send: Return}
+    - {when: always, accept: "Control+Shift+3", toggle: ascii_punct}
+    - {when: always, accept: "Control+Shift+numbersign", toggle: ascii_punct}
+    - {when: always, accept: "Control+Shift+4", toggle: s2t}
+    - {when: always, accept: "Control+Shift+dollar", toggle: s2t}
+    - {when: composing, accept: "Alt+Left", send: "Shift+Left"}
+    - {when: composing, accept: "Alt+Right", send: "Shift+Right"}
+    - {when: composing, accept: "Control+w", send: "Control+BackSpace"}
+    - {when: always, accept: "Shift+space", select: .next}
+    - {when: composing, accept: "Control+Tab", send_sequence: "{Home}{Shift+Right}{1}{Shift+Right}"}
+    - {match: "^/$", accept: "/", send_sequence: "{space}"}
+    - {accept: "Shift+Return", send_sequence: "{option:tone_display=true}{Shift+Return}{option:tone_display=false}"}
     - {when: has_menu, accept: Tab, send: Down}
     - {when: composing, accept: Tab, send: Down}
-    - {when: has_menu, accept: Shift+Tab, send: Up}
+    - {when: has_menu, accept: "Shift+Tab", send: Up}
     - {when: has_menu, accept: ISO_Left_Tab, send: Up}
-    - {when: has_menu, accept: Shift+ISO_Left_Tab, send: Up}
+    - {when: has_menu, accept: "Shift+ISO_Left_Tab", send: Up}
 
   # 诊断日志（纯本地 JSONL，0600 权限，enabled: false 时零 I/O 零开销）
   engine/processors/@before 0: lua_processor@*diagnostic_logger*P
@@ -54,10 +99,14 @@ patch:
     enabled: true
     zh_en_max_candidates: 5
     zh_en_comment_max_meanings: 1
+    zh_en_comment_max_cols: 24
     en_expand_max_candidates: 10
     en_phonetic_enabled: true
     en_comment_enabled: true
-    en_comment_max_meanings: 3
+    en_comment_max_meanings: 1
+    en_comment_max_cols: 20
+    en_comment_max_candidates: 2
+    en_comment_total_max_cols: 32
   diagnostic_log:
     enabled: true
     max_bytes: 10485760
