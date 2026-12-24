@@ -208,7 +208,11 @@ object GrammarModelManager {
         val connection = openWithRedirects(mirror.url)
         try {
             val contentLength =
-                connection.contentLengthLong.takeIf { it > 0L } ?: EXPECTED_SIZE_BYTES
+                connection
+                    .getHeaderField("Content-Length")
+                    ?.toLongOrNull()
+                    ?.takeIf { it > 0L }
+                    ?: EXPECTED_SIZE_BYTES
             val digest = MessageDigest.getInstance("SHA-256")
             var downloaded = 0L
             var lastNotifyTime = 0L
