@@ -57,10 +57,12 @@ import com.osfans.trime.util.monitorCursorAnchor
 import com.osfans.trime.util.styledFloat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import splitties.systemservices.clipboardManager
 import splitties.systemservices.inputMethodManager
 import timber.log.Timber
@@ -194,14 +196,6 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
             it.registerOnChangeListener(recreateInputViewListener)
         }
         prefs.candidates.registerOnChangeListener(recreateCandidatesViewListener)
-        // ensure theme and color managers are initialized after rime is ready
-        lifecycleScope.launch {
-            rime.runOnReady {
-                ThemeManager.init(resources.configuration)
-                ThemeManager.addOnChangedListener(onThemeChangeListener)
-                ColorManager.addOnChangedListener(onColorChangeListener)
-            }
-        }
         InputFeedbackManager.init(this)
         registerReceiver()
         super.onCreate()
@@ -209,6 +203,30 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
         decorView = window.window!!.decorView
         contentView = decorView.findViewById(android.R.id.content)
         lastKnownConfig = Configuration(resources.configuration)
+        // ensure theme and color managers are initialized after rime is ready,
+        // and lazily create the input views if onCreateInputView() ran before
+        // initial deployment finished (returning null while themeScope was null).
+        lifecycleScope.launch {
+            rime.runOnReady {
+                withContext(Dispatchers.Main.immediate) {
+                    ThemeManager.init(resources.configuration)
+                    ThemeManager.addOnChangedListener(onThemeChangeListener)
+                    ColorManager.addOnChangedListener(onColorChangeListener)
+                    if (inputView == null && window?.window != null && ::contentView.isInitialized) {
+                        themeScope?.let { scope ->
+                            Timber.i("Creating deferred input views after Rime became ready")
+                            replaceInputViews(scope)
+                            currentInputEditorInfo?.let { info ->
+                                if (isInputViewShown && inputDeviceManager.useVirtualKeyboard) {
+                                    inputView?.startInput(info, false)
+                                }
+                            }
+                            decorView.requestLayout()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun handleRimeMessage(it: RimeMessage<*>) {
@@ -477,8 +495,9 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
     private val inputViewLocation = intArrayOf(0, 0)
 
     override fun onComputeInsets(outInsets: Insets) {
-        if (inputDeviceManager.useVirtualKeyboard) {
-            inputView?.keyboardView?.getLocationInWindow(inputViewLocation)
+        val keyboardView = inputView?.keyboardView
+        if (inputDeviceManager.useVirtualKeyboard && keyboardView != null) {
+            keyboardView.getLocationInWindow(inputViewLocation)
             outInsets.apply {
                 contentTopInsets = inputViewLocation[1]
                 visibleTopInsets = inputViewLocation[1]
@@ -568,6 +587,9 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
         restarting: Boolean,
     ) {
         Timber.d("onStartInputView: restarting=$restarting")
+        if (inputView == null) {
+            themeScope?.let { replaceInputViews(it) }
+        }
         InputFeedbackManager.startInput()
         postRimeJob {
             updateRimeOption(this)
