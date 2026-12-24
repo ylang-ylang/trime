@@ -12,13 +12,17 @@ import android.media.SoundPool
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.speech.tts.TextToSpeech
 import android.util.SparseIntArray
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.View
 import androidx.annotation.MainThread
+import androidx.annotation.RequiresApi
 import androidx.core.util.containsValue
 import com.osfans.trime.data.prefs.AppPrefs
 import com.osfans.trime.data.soundeffect.SoundEffectManager
@@ -170,9 +174,40 @@ object InputFeedbackManager {
         cacheSoundId()
     }
 
-    private val hasAmplitudeControl =
-        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) &&
-            vibrator.hasAmplitudeControl()
+    private const val DEFAULT_CLICK_DURATION_MS = 12L
+
+    private fun resolveVibrator(context: Context?): Vibrator {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val manager = context?.getSystemService(VibratorManager::class.java)
+            if (manager != null) return manager.defaultVibrator
+        }
+        return vibrator
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun vibrateTouch(
+        activeVibrator: Vibrator,
+        effect: VibrationEffect,
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val attrs =
+                VibrationAttributes
+                    .Builder()
+                    .setUsage(VibrationAttributes.USAGE_TOUCH)
+                    .build()
+            activeVibrator.vibrate(effect, attrs)
+        } else {
+            @Suppress("DEPRECATION")
+            val audioAttrs =
+                AudioAttributes
+                    .Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            @Suppress("DEPRECATION")
+            activeVibrator.vibrate(effect, audioAttrs)
+        }
+    }
 
     private val vibrateOnKeyPress by keyboardPrefs.vibrateOnKeyPress
     private val vibrationDuration by keyboardPrefs.vibrationDuration
@@ -186,29 +221,73 @@ object InputFeedbackManager {
         longPress: Boolean = false,
     ) {
         if (!vibrateOnKeyPress) return
-        val duration: Long = vibrationDuration.toLong()
-        val hfc =
-            if (longPress) {
-                HapticFeedbackConstants.LONG_PRESS
-            } else {
-                HapticFeedbackConstants.KEYBOARD_TAP
-            }
+        val duration = vibrationDuration.toLong()
+        val amplitude = vibrationAmplitude
+        val activeVibrator = resolveVibrator(applicationContext ?: view.context)
+        if (!activeVibrator.hasVibrator()) return
+        val supportsAmplitude =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activeVibrator.hasAmplitudeControl()
 
-        if (duration != 0L) { // use vibrator
-            if (hasAmplitudeControl && vibrationAmplitude != 0) {
-                vibrator.vibrate(VibrationEffect.createOneShot(duration, vibrationAmplitude))
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val ve = VibrationEffect.createOneShot(duration, VibrationEffect.DEFAULT_AMPLITUDE)
-                vibrator.vibrate(ve)
+        runCatching {
+            if (duration > 0L) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val effectiveAmplitude =
+                        if (supportsAmplitude && amplitude in 1..255) {
+                            amplitude
+                        } else {
+                            VibrationEffect.DEFAULT_AMPLITUDE
+                        }
+                    vibrateTouch(
+                        activeVibrator,
+                        VibrationEffect.createOneShot(duration, effectiveAmplitude),
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    activeVibrator.vibrate(duration)
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val effect =
+                    if (supportsAmplitude && amplitude in 1..255) {
+                        VibrationEffect.createOneShot(DEFAULT_CLICK_DURATION_MS, amplitude)
+                    } else {
+                        VibrationEffect.createPredefined(
+                            if (longPress) {
+                                VibrationEffect.EFFECT_HEAVY_CLICK
+                            } else {
+                                VibrationEffect.EFFECT_CLICK
+                            },
+                        )
+                    }
+                vibrateTouch(activeVibrator, effect)
             } else {
-                @Suppress("DEPRECATION")
-                vibrator.vibrate(duration)
+                val hfc =
+                    if (longPress) {
+                        HapticFeedbackConstants.LONG_PRESS
+                    } else {
+                        HapticFeedbackConstants.KEYBOARD_TAP
+                    }
+                val performed =
+                    view.performHapticFeedback(hfc, HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING)
+                if (!performed) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val effectiveAmplitude =
+                            if (supportsAmplitude && amplitude in 1..255) {
+                                amplitude
+                            } else {
+                                VibrationEffect.DEFAULT_AMPLITUDE
+                            }
+                        vibrateTouch(
+                            activeVibrator,
+                            VibrationEffect.createOneShot(DEFAULT_CLICK_DURATION_MS, effectiveAmplitude),
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        activeVibrator.vibrate(DEFAULT_CLICK_DURATION_MS)
+                    }
+                }
             }
-        } else {
-            @Suppress("DEPRECATION")
-            val flags =
-                HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING or HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
-            view.performHapticFeedback(hfc, flags)
+        }.onFailure {
+            Timber.w(it, "Failed to perform key press vibration")
         }
     }
 
