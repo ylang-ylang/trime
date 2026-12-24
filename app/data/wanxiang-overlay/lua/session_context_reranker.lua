@@ -71,6 +71,9 @@ local DEFAULTS = {
     undo_burst_sec = 1.5,
     undo_chain_window_sec = 6.0,
     max_undo_items = 16,
+    userdb_undo_enabled = true,
+    userdb_undo_max_prev_commits = 1,
+    userdb_max_word_len = 7,
     suppress_sec = 120.0,
     transition_gap_sec = 30.0,
     window_size = 8,
@@ -245,6 +248,25 @@ local function load_config(config)
         cfg.undo_window_sec,
         30.0
     )
+    cfg.userdb_undo_enabled = read_bool(
+        config,
+        "session_context/userdb_undo_enabled",
+        DEFAULTS.userdb_undo_enabled
+    )
+    cfg.userdb_undo_max_prev_commits = read_int(
+        config,
+        "session_context/userdb_undo_max_prev_commits",
+        DEFAULTS.userdb_undo_max_prev_commits,
+        0,
+        5
+    )
+    cfg.userdb_max_word_len = read_int(
+        config,
+        "translator/max_word_length",
+        DEFAULTS.userdb_max_word_len,
+        2,
+        16
+    )
     cfg.suppress_sec = read_number(config, "session_context/suppress_sec", DEFAULTS.suppress_sec, 0.0, 3600.0)
     cfg.transition_gap_sec = read_number(config, "session_context/transition_gap_sec", DEFAULTS.transition_gap_sec, 1.0, 300.0)
     cfg.window_size = read_int(config, "session_context/window_size", DEFAULTS.window_size, 2, 20)
@@ -262,7 +284,7 @@ end
 ------------------------------------------------------------
 local Core = {}
 
-function Core.new_state(cfg, clock_fn)
+function Core.new_state(cfg, clock_fn, userdb_undo_fn)
     local resolved = {}
     for k, v in pairs(DEFAULTS) do
         resolved[k] = v
@@ -275,6 +297,7 @@ function Core.new_state(cfg, clock_fn)
     return {
         cfg = resolved,
         clock = clock_fn or default_clock_sec,
+        userdb_undo_fn = userdb_undo_fn,
         -- Ring buffer: slots 1..history_size, head = most recently written slot (0 when empty)
         ring = {},
         head = 0,
@@ -414,6 +437,7 @@ local function trim_undo_tail_right(s, chars_to_trim)
         else
             top.char_len = top.char_len - chars_to_trim
             top.entry = nil
+            top.userdb_targets = nil
             top.undone = true
             chars_to_trim = 0
         end
@@ -454,8 +478,30 @@ function Core.clear_undo(s)
     s.undo_burst_anchor_time = nil
 end
 
+local function append_unique_userdb_targets(dst, src)
+    if not src or #src == 0 then return dst end
+    dst = dst or {}
+    for i = 1, #src do
+        local cand = src[i]
+        if cand and cand.text and cand.text ~= "" and cand.code and cand.code ~= "" then
+            local dup = false
+            for j = 1, #dst do
+                if dst[j].text == cand.text and dst[j].code == cand.code then
+                    dup = true
+                    break
+                end
+            end
+            if not dup then
+                dst[#dst + 1] = cand
+            end
+        end
+    end
+    return (#dst > 0) and dst or nil
+end
+
 -- Records one commit event consisting of an ordered list of committed segments/words.
-function Core.record_commit(s, words, now_override)
+-- Optional `userdb_info` = { per_word = { [idx] = { {text, code, prev_c}, ... } }, full = { {text, code, prev_c}, ... } }
+function Core.record_commit(s, words, now_override, userdb_info)
     if not s or not s.cfg.enabled then return 0 end
     if type(words) == "string" then
         words = { words }
@@ -478,11 +524,14 @@ function Core.record_commit(s, words, now_override)
 
     local added = 0
     local tail = s.undo_tail
+    local per_word_targets = userdb_info and userdb_info.per_word or nil
+    local last_pushed_item = nil
 
     for i = 1, #words do
         local w = words[i]
         if type(w) == "string" and w ~= "" then
             local chars, len = split_pure_han(w, cfg.max_term_len)
+            local wt = per_word_targets and per_word_targets[i] or nil
             if chars and len >= cfg.min_term_len and len <= cfg.max_term_len then
                 local prev = nil
                 if s.last_word and s.last_word_time and (now - s.last_word_time) <= cfg.transition_gap_sec then
@@ -511,13 +560,16 @@ function Core.record_commit(s, words, now_override)
                     active = true,
                 }
                 push_entry(s, entry)
-                tail[#tail + 1] = {
+                local item = {
                     entry = entry,
                     char_len = len,
                     commit_time = now,
                     commit_seq = seq,
                     undone = false,
+                    userdb_targets = append_unique_userdb_targets(nil, wt),
                 }
+                tail[#tail + 1] = item
+                last_pushed_item = item
 
                 -- If word is currently suppressed, do NOT lift suppression immediately;
                 -- record this commit as a recovery candidate that only lifts after >= undo_window_sec clean.
@@ -546,16 +598,26 @@ function Core.record_commit(s, words, now_override)
                 s.last_word_time = nil
                 local clen = utf8_char_count(w)
                 if clen > 0 then
-                    tail[#tail + 1] = {
+                    local item = {
                         entry = nil,
                         char_len = clen,
                         commit_time = now,
                         commit_seq = seq,
                         undone = false,
+                        userdb_targets = append_unique_userdb_targets(nil, wt),
                     }
+                    tail[#tail + 1] = item
+                    last_pushed_item = item
                 end
             end
         end
+    end
+
+    if last_pushed_item and userdb_info and userdb_info.full then
+        last_pushed_item.userdb_targets = append_unique_userdb_targets(
+            last_pushed_item.userdb_targets,
+            userdb_info.full
+        )
     end
 
     prune_undo_tail_left(s, now)
@@ -607,9 +669,26 @@ function Core.on_empty_backspace(s, now_override)
         local item_start = cum + 1
         cum = cum + item.char_len
         reachable_cum = cum
-        if target_offset >= item_start and item.entry and not item.undone then
+        if target_offset >= item_start and not item.undone and (item.entry or item.userdb_targets) then
             item.undone = true
-            suppress_word(s, item.entry.text, now)
+            if item.entry then
+                suppress_word(s, item.entry.text, now)
+            end
+            if item.userdb_targets then
+                local max_prev = cfg.userdb_undo_max_prev_commits
+                local can_undo_db = cfg.userdb_undo_enabled and type(s.userdb_undo_fn) == "function"
+                for j = 1, #item.userdb_targets do
+                    local ut = item.userdb_targets[j]
+                    if ut and ut.text and ut.text ~= "" then
+                        suppress_word(s, ut.text, now)
+                        if can_undo_db and ut.code and ut.code ~= ""
+                            and ut.prev_c ~= nil and ut.prev_c <= max_prev
+                        then
+                            pcall(s.userdb_undo_fn, ut.text, ut.code, ut.prev_c)
+                        end
+                    end
+                end
+            end
             invalidated_any = true
         end
     end
@@ -971,38 +1050,185 @@ local function is_preedit_starter_key(code)
     return (code >= 0x61 and code <= 0x7a) or code == 0x2f or code == 0x60
 end
 
+------------------------------------------------------------
+-- Rime UserDB Undo Helpers (pcall-guarded for Linux + Trime)
+------------------------------------------------------------
+local function decode_entry_code(mem, entry)
+    if not mem or not mem.decode or not entry or not entry.code then
+        return nil
+    end
+    local ok, dec = pcall(function() return mem:decode(entry.code) end)
+    if not ok or type(dec) ~= "table" or #dec == 0 then
+        return nil
+    end
+    return dec
+end
+
+local function lookup_userdb_commit_count(mem, text, code)
+    if not mem or not mem.user_lookup or not mem.iter_user then
+        return nil
+    end
+    if type(text) ~= "string" or text == "" or type(code) ~= "string" or code == "" then
+        return nil
+    end
+    local ok, count = pcall(function()
+        if not mem:user_lookup(code, false) then
+            return 0
+        end
+        local max_c = 0
+        for entry in mem:iter_user() do
+            if entry and entry.text == text then
+                local c = entry.commit_count or 0
+                if c > max_c then
+                    max_c = c
+                end
+            end
+        end
+        return max_c
+    end)
+    if not ok then
+        return nil
+    end
+    return count
+end
+
+local function undo_userdb_entry(mem, text, code)
+    if not mem or not mem.user_lookup or not mem.iter_user or not mem.update_userdict then
+        return false
+    end
+    if type(text) ~= "string" or text == "" or type(code) ~= "string" or code == "" then
+        return false
+    end
+    local ok, undone = pcall(function()
+        if not mem:user_lookup(code, false) then
+            return false
+        end
+        local hits = {}
+        for entry in mem:iter_user() do
+            if entry and entry.text == text then
+                hits[#hits + 1] = entry
+            end
+        end
+        if #hits == 0 then
+            return false
+        end
+        local started = false
+        if mem.start_session then
+            started = mem:start_session() == true
+        end
+        local any = false
+        for i = 1, #hits do
+            if mem:update_userdict(hits[i], -1, "") then
+                any = true
+            end
+        end
+        if started and mem.finish_session then
+            mem:finish_session()
+        end
+        return any
+    end)
+    return ok and undone or false
+end
+
+local function make_userdb_target(mem, text, dec_codes, max_word_len)
+    if not mem or not dec_codes or #dec_codes == 0 then
+        return nil
+    end
+    local chars, len = split_pure_han(text, max_word_len)
+    if not chars or len < 2 or len > max_word_len then
+        return nil
+    end
+    local code = table.concat(dec_codes, " ")
+    if code == "" then
+        return nil
+    end
+    local prev_c = lookup_userdb_commit_count(mem, text, code)
+    if prev_c == nil then
+        return nil
+    end
+    return {
+        text = text,
+        code = code,
+        prev_c = prev_c,
+    }
+end
+
 -- Extract committed words using Rime's segmentation/sentence entries when available,
 -- falling back cleanly to ctx:get_commit_text().
-local function extract_committed_words(ctx)
-    if not ctx then return nil end
+-- When `mem` is provided, also snapshots pre-commit userdb commit counts (commit_notifier
+-- runs before script_translator Memorize) so immediate BackSpace can cleanly undo
+-- newly-created or fragile wrong entries without harming established vocabulary.
+local function extract_committed_info(ctx, mem, max_word_len)
+    if not ctx then return nil, nil end
     local text = ctx.get_commit_text and ctx:get_commit_text() or ""
-    if text == "" then return nil end
+    if text == "" then return nil, nil end
+
+    max_word_len = max_word_len or DEFAULTS.userdb_max_word_len
 
     local comp = ctx.composition
     if comp and comp.toSegmentation then
         local segm = comp:toSegmentation()
         if segm and segm.size and segm.size > 0 then
             local parts = {}
+            local per_word = {}
+            local all_codes = {}
+            local all_han_eligible = (mem ~= nil)
             local valid = true
             for i = 0, segm.size - 1 do
                 local seg = segm:get_at(i)
                 local cand = seg and seg.get_selected_candidate and seg:get_selected_candidate() or nil
                 if cand then
                     local genuine = cand.get_genuine and cand:get_genuine() or cand
+                    local eligible = candidate_type_eligible(cand)
+                    local phrase = (mem and eligible and genuine and genuine.to_phrase) and genuine:to_phrase() or nil
+                    local seg_dec = phrase and phrase.entry and decode_entry_code(mem, phrase.entry) or nil
+                    if all_han_eligible then
+                        if eligible and seg_dec then
+                            for k = 1, #seg_dec do
+                                all_codes[#all_codes + 1] = seg_dec[k]
+                            end
+                        else
+                            all_han_eligible = false
+                        end
+                    end
+
                     local sentence = genuine and genuine.to_sentence and genuine:to_sentence() or nil
                     if sentence and sentence.entrys_size and sentence.entrys_size > 1
                         and sentence.text == cand.text and sentence.entrys
                     then
+                        local last_idx = nil
                         for _, entry in ipairs(sentence.entrys) do
                             local part = entry and entry.text or ""
                             if part == "" then
                                 valid = false
                                 break
                             end
-                            parts[#parts + 1] = part
+                            local idx = #parts + 1
+                            parts[idx] = part
+                            last_idx = idx
+                            if mem and eligible then
+                                local sub_dec = decode_entry_code(mem, entry)
+                                local t = make_userdb_target(mem, part, sub_dec, max_word_len)
+                                if t then
+                                    per_word[idx] = append_unique_userdb_targets(per_word[idx], { t })
+                                end
+                            end
+                        end
+                        if valid and last_idx and mem and eligible and seg_dec then
+                            local st = make_userdb_target(mem, sentence.text, seg_dec, max_word_len)
+                            if st then
+                                per_word[last_idx] = append_unique_userdb_targets(per_word[last_idx], { st })
+                            end
                         end
                     elseif cand.text and cand.text ~= "" then
-                        parts[#parts + 1] = cand.text
+                        local idx = #parts + 1
+                        parts[idx] = cand.text
+                        if mem and eligible and seg_dec then
+                            local pt = make_userdb_target(mem, cand.text, seg_dec, max_word_len)
+                            if pt then
+                                per_word[idx] = append_unique_userdb_targets(per_word[idx], { pt })
+                            end
+                        end
                     else
                         valid = false
                     end
@@ -1012,12 +1238,28 @@ local function extract_committed_words(ctx)
                 if not valid then break end
             end
             if valid and #parts > 0 and table.concat(parts) == text then
-                return parts
+                local userdb_info = nil
+                if mem then
+                    local full_targets = nil
+                    if segm.size > 1 and all_han_eligible and #all_codes > 0 then
+                        local ft = make_userdb_target(mem, text, all_codes, max_word_len)
+                        if ft then
+                            full_targets = { ft }
+                        end
+                    end
+                    if next(per_word) ~= nil or full_targets then
+                        userdb_info = {
+                            per_word = per_word,
+                            full = full_targets,
+                        }
+                    end
+                end
+                return parts, userdb_info
             end
         end
     end
 
-    return { text }
+    return { text }, nil
 end
 
 local function attach_or_create_state(env)
@@ -1048,14 +1290,35 @@ end
 local P = {}
 
 function P.init(env)
+    if env._mem then
+        pcall(function() env._mem:disconnect() end)
+        env._mem = nil
+    end
+
     local s = attach_or_create_state(env)
     local ctx = env.engine.context
+    local config = env.engine.schema and env.engine.schema.config or nil
     env._bs_keycode = (KeyEvent and KeyEvent("BackSpace").keycode) or BACKSPACE_KEYCODE
+
+    local user_dict_enabled = read_bool(config, "translator/enable_user_dict", true)
+    if s.cfg.enabled and s.cfg.userdb_undo_enabled and user_dict_enabled
+        and type(Memory) == "function" and env.engine and env.engine.schema
+    then
+        local ok, mem = pcall(Memory, env.engine, env.engine.schema)
+        if ok and mem then
+            env._mem = mem
+            s.userdb_undo_fn = function(text, code)
+                return undo_userdb_entry(env._mem, text, code)
+            end
+        end
+    end
+
     env._commit_conn = ctx.commit_notifier:connect(function(c)
         if not s.cfg.enabled then return end
-        local words = extract_committed_words(c)
+        local mem = (s.cfg.userdb_undo_enabled and env._mem) or nil
+        local words, userdb_info = extract_committed_info(c, mem, s.cfg.userdb_max_word_len)
         if words then
-            Core.record_commit(s, words)
+            Core.record_commit(s, words, nil, userdb_info)
         end
     end)
 end
@@ -1146,12 +1409,19 @@ end
 
 function P.fini(env)
     if env._commit_conn then
-        env._commit_conn:disconnect()
+        pcall(function() env._commit_conn:disconnect() end)
         env._commit_conn = nil
     end
     local s = env.state
-    if s and sessions[s.id] == s then
-        sessions[s.id] = nil
+    if s then
+        s.userdb_undo_fn = nil
+        if sessions[s.id] == s then
+            sessions[s.id] = nil
+        end
+    end
+    if env._mem then
+        pcall(function() env._mem:disconnect() end)
+        env._mem = nil
     end
     env.state = nil
 end

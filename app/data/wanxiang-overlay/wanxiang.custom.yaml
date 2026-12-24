@@ -42,6 +42,8 @@ patch:
     max_age_sec: 900
     undo_window_sec: 3
     undo_chain_window_sec: 6
+    userdb_undo_enabled: true
+    userdb_undo_max_prev_commits: 1
     suppress_sec: 120
     transition_gap_sec: 30
     window_size: 8
