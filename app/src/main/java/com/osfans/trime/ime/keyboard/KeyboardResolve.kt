@@ -4,6 +4,9 @@
 
 package com.osfans.trime.ime.keyboard
 
+import com.osfans.trime.data.theme.ThemePrefs
+import kotlin.math.roundToInt
+
 /**
  * Pure resolvers for the keyboard geometry cascade (key -> keyboard config ->
  * theme style). The three legacy merge conventions are kept explicit so the
@@ -59,3 +62,21 @@ internal fun pickLandscape(
     landscapeValue: Int,
     landscape: Boolean,
 ): Int = if (landscape && landscapeValue > 0) landscapeValue else value
+
+/**
+ * Scales a keyboard vertical dimension in pixels by [scalePercent] (clamped to
+ * [ThemePrefs.MIN_KEYBOARD_HEIGHT_SCALE]..[ThemePrefs.MAX_KEYBOARD_HEIGHT_SCALE]).
+ * Non-positive inputs remain 0; positive inputs stay at least 1 px.
+ */
+internal fun scaleKeyboardHeight(
+    basePx: Int,
+    scalePercent: Int,
+): Int {
+    if (basePx <= 0) return 0
+    val clamped =
+        scalePercent.coerceIn(
+            ThemePrefs.MIN_KEYBOARD_HEIGHT_SCALE,
+            ThemePrefs.MAX_KEYBOARD_HEIGHT_SCALE,
+        )
+    return (basePx * clamped / 100f).roundToInt().coerceAtLeast(1)
+}

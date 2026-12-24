@@ -268,4 +268,5 @@
     <string name="grammar_model_manage_message">已就绪（%1$s MB）\n%2$s\n\n保存在用户目录中，后续覆盖升级 APK 不会删除。</string>
     <string name="grammar_model_removed_toast">已删除语法模型</string>
     <string name="grammar_model_ready_notification">万象语法模型已就绪并完成部署</string>
+    <string name="keyboard_height_scale">键盘高度缩放</string>
 </resources>

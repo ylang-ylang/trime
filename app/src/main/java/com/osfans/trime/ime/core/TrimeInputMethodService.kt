@@ -105,6 +105,7 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
         prefs.keyboard.hideKeyHint,
         prefs.keyboard.hideInputBar,
         prefs.advanced.ignoreSystemGestureInsets,
+        ThemeManager.prefs.keyboardHeightScale,
     )
 
     private val themeScope: ThemeScope?
@@ -117,7 +118,15 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
     private val recreateInputViewListener =
         PreferenceDelegate.OnChangeListener<Any> { _, _ ->
             if (isInputAreaReady()) {
-                themeScope?.let { replaceInputView(it) }
+                themeScope?.let {
+                    replaceInputView(it)
+                    currentInputEditorInfo?.let { info ->
+                        if (isInputViewShown && inputDeviceManager.useVirtualKeyboard) {
+                            inputView?.startInput(info, false)
+                        }
+                    }
+                    decorView.requestLayout()
+                }
             }
         }
 

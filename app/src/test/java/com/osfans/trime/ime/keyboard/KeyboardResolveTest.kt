@@ -140,4 +140,36 @@ class KeyboardResolveTest :
                 }
             }
         }
+
+        Given("a keyboard height scaler") {
+            When("scale is 100%") {
+                Then("the base pixel height is preserved") {
+                    scaleKeyboardHeight(275, 100) shouldBe 275
+                }
+            }
+
+            When("scale is within range") {
+                Then("heights scale proportionally with rounding") {
+                    scaleKeyboardHeight(275, 80) shouldBe 220
+                    scaleKeyboardHeight(275, 90) shouldBe 248
+                    scaleKeyboardHeight(275, 110) shouldBe 303
+                    scaleKeyboardHeight(275, 125) shouldBe 344
+                }
+            }
+
+            When("scale is outside bounds") {
+                Then("scale is clamped to 70%..125%") {
+                    scaleKeyboardHeight(200, 10) shouldBe 140
+                    scaleKeyboardHeight(200, 250) shouldBe 250
+                }
+            }
+
+            When("base height is non-positive or very small") {
+                Then("non-positive stays 0 and positive stays at least 1") {
+                    scaleKeyboardHeight(0, 100) shouldBe 0
+                    scaleKeyboardHeight(-10, 100) shouldBe 0
+                    scaleKeyboardHeight(1, 70) shouldBe 1
+                }
+            }
+        }
     })

@@ -1,9 +1,9 @@
 patch:
-  style/keyboard_height: 300
-  style/keyboard_height_land: 230
-  style/key_height: 60
+  style/keyboard_height: 275
+  style/keyboard_height_land: 215
+  style/key_height: 54
   style/vertical_gap: 10
-  style/candidate_view_height: 40
+  style/candidate_view_height: 36
   style/candidate_text_size: 20
   style/key_text_size: 25
   preset_color_schemes/default/dark_scheme: dark_modern

@@ -9,6 +9,7 @@ import android.content.Context
 import android.view.KeyEvent
 import com.osfans.trime.data.prefs.AppPrefs
 import com.osfans.trime.data.theme.Theme
+import com.osfans.trime.data.theme.ThemeManager
 import com.osfans.trime.data.theme.model.TextKeyboard
 import com.osfans.trime.data.theme.model.orAbsent
 import com.osfans.trime.ime.keyboard.KeyboardPrefs.isLandscapeMode
@@ -33,13 +34,18 @@ class Keyboard(
     /** 默認鍵寬  */
     private val keyWidth: Int = (allowedWidth * theme.style.keyWidth / 100).toInt()
 
+    private val keyboardHeightScale: Int by ThemeManager.prefs.keyboardHeightScale
+
     /** 默認鍵高 (NOTE: 无需 dp 转换，会被 keyboardHeight 等比例缩放) */
     private val keyHeight: Int =
         resolvePositive(selfConfig?.height?.toInt(), theme.style.keyHeight)
 
     /** 默認行距  */
     internal val verticalGap: Int =
-        resolvePositive(selfConfig?.verticalGap, theme.style.verticalGap) { context.dp(it) }
+        scaleKeyboardHeight(
+            resolvePositive(selfConfig?.verticalGap, theme.style.verticalGap) { context.dp(it) },
+            keyboardHeightScale,
+        )
 
     /** 默認按鍵圓角半徑  */
     val roundCorner: Float =
@@ -101,16 +107,19 @@ class Keyboard(
     val asciiKeyboard: String? = selfConfig?.asciiKeyboard // 英文鍵盤
 
     val keyboardHeight: Int =
-        resolvePositive(
-            selfConfig?.let {
-                pickLandscape(it.keyboardHeight, it.keyboardHeightLand, context.isLandscapeMode())
-            },
-            pickLandscape(
-                theme.style.keyboardHeight,
-                theme.style.keyboardHeightLand,
-                context.isLandscapeMode(),
-            ),
-        ) { context.dp(it) }
+        scaleKeyboardHeight(
+            resolvePositive(
+                selfConfig?.let {
+                    pickLandscape(it.keyboardHeight, it.keyboardHeightLand, context.isLandscapeMode())
+                },
+                pickLandscape(
+                    theme.style.keyboardHeight,
+                    theme.style.keyboardHeightLand,
+                    context.isLandscapeMode(),
+                ),
+            ) { context.dp(it) },
+            keyboardHeightScale,
+        )
 
     private val expandKeypressArea: Boolean by AppPrefs.defaultInstance().keyboard.expandKeypressArea
 

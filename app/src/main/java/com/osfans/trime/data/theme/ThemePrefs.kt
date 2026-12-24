@@ -64,10 +64,25 @@ class ThemePrefs(
             true,
         )
 
+    val keyboardHeightScale =
+        int(
+            R.string.keyboard_height_scale,
+            KEYBOARD_HEIGHT_SCALE,
+            DEFAULT_KEYBOARD_HEIGHT_SCALE,
+            MIN_KEYBOARD_HEIGHT_SCALE,
+            MAX_KEYBOARD_HEIGHT_SCALE,
+            "%",
+            step = 5,
+        )
+
     companion object {
         const val SELECTED_THEME = "selected_theme"
         const val NORMAL_MODE_COLOR = "normal_mode_color"
         const val FOLLOW_SYSTEM_DAY_NIGHT = "follow_system_day_night"
         const val NAVBAR_BACKGROUND = "navbar_background"
+        const val KEYBOARD_HEIGHT_SCALE = "keyboard_height_scale"
+        const val MIN_KEYBOARD_HEIGHT_SCALE = 70
+        const val MAX_KEYBOARD_HEIGHT_SCALE = 125
+        const val DEFAULT_KEYBOARD_HEIGHT_SCALE = 100
     }
 }

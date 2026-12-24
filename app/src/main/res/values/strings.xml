@@ -269,4 +269,5 @@
     <string name="grammar_model_manage_message">Installed (%1$s MB)\n%2$s\n\nThis file stays in user data and is preserved across APK upgrades.</string>
     <string name="grammar_model_removed_toast">Grammar model removed</string>
     <string name="grammar_model_ready_notification">Wanxiang grammar model installed and deployed</string>
+    <string name="keyboard_height_scale">Keyboard height scale</string>
 </resources>
