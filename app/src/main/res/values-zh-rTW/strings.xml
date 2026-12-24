@@ -251,7 +251,7 @@
     <string name="word_segment">分词</string>
     <string name="star_success">收藏成功</string>
     <string name="ignore_system_gesture_insets">忽略系統手勢插邊</string>
-    <string name="grammar_model_category">語法模型</string>
+    <string name="grammar_model_category">模型與更新</string>
     <string name="grammar_model_title">萬象語法模型（366 MB）</string>
     <string name="grammar_model_not_installed_summary">未下載 · 點擊一鍵下載以增強整句與長詞準確度</string>
     <string name="grammar_model_ready_summary">已就緒（%1$s MB）· 覆蓋升級 APK 不遺失</string>
@@ -270,4 +270,25 @@
     <string name="grammar_model_removed_toast">已刪除語法模型</string>
     <string name="grammar_model_ready_notification">萬象語法模型已就緒並完成部署</string>
     <string name="keyboard_height_scale">鍵盤高度縮放</string>
+    <string name="app_update_title">檢查應用程式更新</string>
+    <string name="app_update_idle_summary">目前版本 %1$s · 點擊檢查更新</string>
+    <string name="app_update_checking_summary">正在檢查更新…</string>
+    <string name="app_update_up_to_date_summary">已是最新版本（%1$s）</string>
+    <string name="app_update_up_to_date_dialog">目前已是最新版本（%1$s）。</string>
+    <string name="app_update_available_summary">發現新版本 %1$s（%2$s MB）· 點擊立即更新</string>
+    <string name="app_update_available_dialog_title">發現新版本</string>
+    <string name="app_update_available_dialog_message">目前版本：%1$s\n最新版本：%2$s（%3$s MB）\n\n更新內容：\n%4$s</string>
+    <string name="app_update_no_notes">暫無更新說明。</string>
+    <string name="app_update_now_action">立即更新</string>
+    <string name="app_update_downloading_summary">正在下載 %1$s… %2$d%%（%3$s / %4$s MB）</string>
+    <string name="app_update_ready_summary">%1$s 已校驗完成 · 點擊立即安裝</string>
+    <string name="app_update_failed_summary">更新失敗：%1$s · 點擊重試</string>
+    <string name="app_update_failed_generic">網路異常</string>
+    <string name="app_update_no_apk_asset">最新 Release 未找到可安裝的 APK</string>
+    <string name="app_update_cancel_download_message">正在下載應用程式更新，是否取消下載？</string>
+    <string name="app_update_cancel_action">取消下載</string>
+    <string name="app_update_permission_title">允許安裝應用程式更新</string>
+    <string name="app_update_permission_message">需要允許「同文·萬象」安裝未知應用程式，授權後返回點擊即可繼續安裝更新。</string>
+    <string name="app_update_permission_action">前往授權</string>
+    <string name="app_update_install_launch_failed">無法開啟系統安裝程式</string>
 </resources>

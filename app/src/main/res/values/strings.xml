@@ -251,7 +251,7 @@
     <string name="word_segment">Word segment</string>
     <string name="star_success">Star success</string>
     <string name="ignore_system_gesture_insets">Ignore system gesture insets</string>
-    <string name="grammar_model_category">Language Model</string>
+    <string name="grammar_model_category">Model &amp; Updates</string>
     <string name="grammar_model_title">Wanxiang Grammar Model (366 MB)</string>
     <string name="grammar_model_not_installed_summary">Not downloaded · Tap to download for better sentence &amp; long-phrase accuracy</string>
     <string name="grammar_model_ready_summary">Ready (%1$s MB) · Preserved across APK upgrades</string>
@@ -270,4 +270,25 @@
     <string name="grammar_model_removed_toast">Grammar model removed</string>
     <string name="grammar_model_ready_notification">Wanxiang grammar model installed and deployed</string>
     <string name="keyboard_height_scale">Keyboard height scale</string>
+    <string name="app_update_title">Check for app updates</string>
+    <string name="app_update_idle_summary">Current version %1$s · Tap to check for updates</string>
+    <string name="app_update_checking_summary">Checking for updates…</string>
+    <string name="app_update_up_to_date_summary">Up to date (%1$s)</string>
+    <string name="app_update_up_to_date_dialog">You are already on the latest version (%1$s).</string>
+    <string name="app_update_available_summary">New version %1$s (%2$s MB) available · Tap to update</string>
+    <string name="app_update_available_dialog_title">New Version Available</string>
+    <string name="app_update_available_dialog_message">Current: %1$s\nLatest: %2$s (%3$s MB)\n\nRelease notes:\n%4$s</string>
+    <string name="app_update_no_notes">No release notes provided.</string>
+    <string name="app_update_now_action">Update Now</string>
+    <string name="app_update_downloading_summary">Downloading %1$s… %2$d%% (%3$s / %4$s MB)</string>
+    <string name="app_update_ready_summary">%1$s verified and ready · Tap to install</string>
+    <string name="app_update_failed_summary">Update failed: %1$s · Tap to retry</string>
+    <string name="app_update_failed_generic">Network error</string>
+    <string name="app_update_no_apk_asset">No installable APK found in latest release</string>
+    <string name="app_update_cancel_download_message">App update is downloading. Cancel it?</string>
+    <string name="app_update_cancel_action">Cancel Download</string>
+    <string name="app_update_permission_title">Allow App Installs</string>
+    <string name="app_update_permission_message">Please allow Trime Wanxiang to install unknown apps, then return and tap to install the update.</string>
+    <string name="app_update_permission_action">Open Settings</string>
+    <string name="app_update_install_launch_failed">Failed to open system installer</string>
 </resources>

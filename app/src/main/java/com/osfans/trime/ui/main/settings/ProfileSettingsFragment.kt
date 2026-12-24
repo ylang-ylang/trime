@@ -73,6 +73,7 @@ class ProfileSettingsFragment : PaddingPreferenceFragment() {
     private lateinit var dataStorageModePreference: ListPreference
     private lateinit var dataPathPreference: Preference
     private lateinit var grammarModelPreference: Preference
+    private lateinit var appUpdatePreference: Preference
 
     private lateinit var editSyncIntervalPreference: EditTextIntPreference
 
@@ -263,6 +264,11 @@ class ProfileSettingsFragment : PaddingPreferenceFragment() {
                         }
                     },
                 )
+                addPreference(
+                    AppUpdateUiHelper.createUpdatePreference(this@ProfileSettingsFragment, ctx).also {
+                        appUpdatePreference = it
+                    },
+                )
             }
             addCategory(R.string.synchronization) {
                 isIconSpaceReserved = false
@@ -389,6 +395,7 @@ class ProfileSettingsFragment : PaddingPreferenceFragment() {
                 }
             }
         }
+        AppUpdateUiHelper.observeState(this, appUpdatePreference)
     }
 
     private fun updateGrammarModelSummary(state: GrammarModelManager.State) {

@@ -9,24 +9,28 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.view.View
 import androidx.navigation.fragment.findNavController
 import androidx.preference.Preference
 import com.osfans.trime.BuildConfig
 import com.osfans.trime.R
 import com.osfans.trime.ui.common.PaddingPreferenceFragment
+import com.osfans.trime.ui.main.settings.AppUpdateUiHelper
 import com.osfans.trime.util.Const
 import com.osfans.trime.util.addCategory
 import com.osfans.trime.util.addPreference
 import com.osfans.trime.util.formatDateTime
 
 class AboutFragment : PaddingPreferenceFragment() {
+    private lateinit var appUpdatePreference: Preference
 
     @SuppressLint("UseKtx")
     override fun onCreatePreferences(
         savedInstanceState: Bundle?,
         rootKey: String?,
     ) {
-        preferenceScreen = preferenceManager.createPreferenceScreen(requireContext()).apply {
+        val ctx = requireContext()
+        preferenceScreen = preferenceManager.createPreferenceScreen(ctx).apply {
             addPreference(R.string.current_version, Const.VERSION_NAME) {
                 startActivity(
                     Intent(
@@ -35,6 +39,11 @@ class AboutFragment : PaddingPreferenceFragment() {
                     ),
                 )
             }
+            addPreference(
+                AppUpdateUiHelper.createUpdatePreference(this@AboutFragment, ctx).also {
+                    appUpdatePreference = it
+                },
+            )
             addPreference(R.string.librime_version, BuildConfig.LIBRIME_VERSION) {
                 val hash = getCommitFromVersionName(BuildConfig.LIBRIME_VERSION)
                 startActivity(
@@ -135,6 +144,14 @@ class AboutFragment : PaddingPreferenceFragment() {
                 }
             }
         }
+    }
+
+    override fun onViewCreated(
+        view: View,
+        savedInstanceState: Bundle?,
+    ) {
+        super.onViewCreated(view, savedInstanceState)
+        AppUpdateUiHelper.observeState(this, appUpdatePreference)
     }
 
     companion object {
