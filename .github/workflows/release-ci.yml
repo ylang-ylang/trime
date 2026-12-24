@@ -5,9 +5,6 @@
 name: Release
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - 'v*'
 env:
   CI_NAME: Release CI
 jobs:

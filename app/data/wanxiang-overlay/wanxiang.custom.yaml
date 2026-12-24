@@ -13,9 +13,12 @@ patch:
   menu/page_size: 7
   grammar/language: wanxiang-lts-zh-hans
 
+  # 诊断日志（纯本地 JSONL，0600 权限，enabled: false 时零 I/O 零开销）
+  engine/processors/@before 0: lua_processor@*diagnostic_logger*P
   # 第 2 层：纯本地、纯通用、零硬编码有状态会话上下文候选重排
-  engine/processors/@before 0: lua_processor@*session_context_reranker*P
+  engine/processors/@before 1: lua_processor@*session_context_reranker*P
   engine/filters/@before 13: lua_filter@*session_context_reranker*F
+  engine/filters/@after last: lua_filter@*diagnostic_logger*F
   session_context:
     enabled: true
     history_size: 40
@@ -26,3 +29,8 @@ patch:
     transition_gap_sec: 30
     window_size: 8
     debug_comment: false
+  diagnostic_log:
+    enabled: true
+    max_bytes: 10485760
+    top_k: 5
+    post_bs_window_ms: 10000

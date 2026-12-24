@@ -19,6 +19,7 @@ local BACKSPACE_KEYCODE = 0xff08
 local K_NOOP = 2
 
 local SESSION_PROPERTY = "session_context_reranker.session_id"
+local RERANK_META_PROPERTY = "session_context_reranker.last_rerank"
 local sessions = setmetatable({}, { __mode = "v" })
 local session_serial = 0
 
@@ -934,15 +935,21 @@ end
 
 function F.func(input, env)
     local s = env.state
+    local ctx = env.engine and env.engine.context or nil
     if not s or not s.cfg.enabled or s.active_count <= 0 then
+        if ctx and ctx.set_property then
+            ctx:set_property(RERANK_META_PROPERTY, "")
+        end
         for cand in input:iter() do
             yield(cand)
         end
         return
     end
 
-    local ctx = env.engine.context
     if is_special_context(ctx) then
+        if ctx and ctx.set_property then
+            ctx:set_property(RERANK_META_PROPERTY, "")
+        end
         for cand in input:iter() do
             yield(cand)
         end
@@ -959,16 +966,40 @@ function F.func(input, env)
     end
 
     local n = #window
+    local reranked = false
     if n >= 2 then
         local action, promoted, info = Core.rerank_window(s, window)
-        if action and promoted and s.cfg.debug_comment then
-            local tag = string.format(
-                "[ctx%d:%.2f e=%.2f m=%.2f t=%.2f]",
-                info.to, info.eff, info.exact, info.morph, info.trans
-            )
-            local existing = promoted.comment or ""
-            promoted.comment = (existing ~= "") and (existing .. " " .. tag) or tag
+        if action and promoted and info then
+            reranked = true
+            if ctx and ctx.set_property then
+                ctx:set_property(
+                    RERANK_META_PROPERTY,
+                    string.format(
+                        "%s\t%s\t%d\t%d\t%.3f\t%.3f\t%.3f\t%.3f\t%s",
+                        ctx.input or "",
+                        action,
+                        info.from or 0,
+                        info.to or 0,
+                        info.eff or 0.0,
+                        info.exact or 0.0,
+                        info.morph or 0.0,
+                        info.trans or 0.0,
+                        promoted.text or ""
+                    )
+                )
+            end
+            if s.cfg.debug_comment then
+                local tag = string.format(
+                    "[ctx%d:%.2f e=%.2f m=%.2f t=%.2f]",
+                    info.to, info.eff, info.exact, info.morph, info.trans
+                )
+                local existing = promoted.comment or ""
+                promoted.comment = (existing ~= "") and (existing .. " " .. tag) or tag
+            end
         end
+    end
+    if not reranked and ctx and ctx.set_property then
+        ctx:set_property(RERANK_META_PROPERTY, "")
     end
 
     for i = 1, n do
