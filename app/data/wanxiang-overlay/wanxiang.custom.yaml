@@ -16,11 +16,23 @@ patch:
   translator/disable_user_dict_for_patterns:
     - "^[a-z]{1,2}$"
 
+  # 有候选菜单时用 Tab / Shift+Tab（兼容 X11/Wayland 的 ISO_Left_Tab 与 Shift+ISO_Left_Tab）上下切换候选，
+  # 追加到 key_binder/bindings 末尾覆盖万象默认将 Tab 绑定为 Control+Right（音节跳转）的行为；非组词态 100% 透传。
+  key_binder/bindings/+:
+    - {when: has_menu, accept: Tab, send: Down}
+    - {when: composing, accept: Tab, send: Down}
+    - {when: has_menu, accept: Shift+Tab, send: Up}
+    - {when: has_menu, accept: ISO_Left_Tab, send: Up}
+    - {when: has_menu, accept: Shift+ISO_Left_Tab, send: Up}
+
   # 诊断日志（纯本地 JSONL，0600 权限，enabled: false 时零 I/O 零开销）
   engine/processors/@before 0: lua_processor@*diagnostic_logger*P
   # 第 2 层：纯本地、纯通用、零硬编码有状态会话上下文候选重排
   engine/processors/@before 1: lua_processor@*session_context_reranker*P
+  # 分号（;）按需中译英 / 英文音标与词形展开 / 常规英文候选简洁中译注释
+  engine/processors/@before 2: lua_processor@*semicolon_translator*P
   engine/filters/@before 13: lua_filter@*session_context_reranker*F
+  engine/filters/@before last: lua_filter@*semicolon_translator*F
   engine/filters/@after last: lua_filter@*diagnostic_logger*F
   session_context:
     enabled: true
@@ -36,6 +48,14 @@ patch:
     rank1_threshold: 1.45
     rank1_min_clean_count: 2
     debug_comment: false
+  semicolon_translator:
+    enabled: true
+    zh_en_max_candidates: 5
+    zh_en_comment_max_meanings: 1
+    en_expand_max_candidates: 10
+    en_phonetic_enabled: true
+    en_comment_enabled: true
+    en_comment_max_meanings: 3
   diagnostic_log:
     enabled: true
     max_bytes: 10485760

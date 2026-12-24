@@ -110,6 +110,7 @@ REQUIRED_FILES=(
   "$SHARED_DIR/wanxiang_phrase.custom.yaml"
   "$SHARED_DIR/dicts/jichu.dict.yaml"
   "$SHARED_DIR/lua/diagnostic_logger.lua"
+  "$SHARED_DIR/lua/semicolon_translator.lua"
   "$SHARED_DIR/lua/session_context_reranker.lua"
   "$SHARED_DIR/lua/wanxiang/wanxiang.lua"
   "$SHARED_DIR/tongwenfeng.trime.yaml"

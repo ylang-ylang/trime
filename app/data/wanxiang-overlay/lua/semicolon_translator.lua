@@ -1,0 +1,1520 @@
+-- semicolon_translator.lua
+-- Pure local, zero-hardcoding semicolon (;) on-demand Chinese->English translation,
+-- English phonetic / morphological / abbreviation expansion, and non-intrusive
+-- concise Chinese comments on regular English candidates.
+--
+-- Compatible with Lua 5.3/5.4/5.5 (Linux fcitx5-rime) and LuaJIT 2.1 (Android Trime).
+--
+-- Mounting in wanxiang.custom.yaml:
+--   engine/processors/@before 2: lua_processor@*semicolon_translator*P
+--   engine/filters/@before last: lua_filter@*semicolon_translator*F
+
+local byte = string.byte
+local sub = string.sub
+local find = string.find
+local gsub = string.gsub
+local lower = string.lower
+local concat = table.concat
+local floor = math.floor
+local min = math.min
+local type = type
+local tostring = tostring
+local tonumber = tonumber
+local pairs = pairs
+local pcall = pcall
+
+local K_ACCEPTED = 1
+local K_NOOP = 2
+
+local KEY_SEMICOLON = 0x3b
+local KEY_SPACE = 0x20
+local KEY_MINUS = 0x2d
+local KEY_EQUAL = 0x3d
+local KEY_BACKSPACE = 0xff08
+local KEY_TAB = 0xff09
+local KEY_ISO_LEFT_TAB = 0xfe20
+local KEY_ESCAPE = 0xff1b
+local KEY_HOME = 0xff50
+local KEY_UP = 0xff52
+local KEY_DOWN = 0xff54
+local KEY_PAGE_UP = 0xff55
+local KEY_PAGE_DOWN = 0xff56
+local KEY_END = 0xff57
+local KEY_KP_0 = 0xffb0
+local KEY_KP_9 = 0xffb9
+local KEY_MOD_MIN = 0xffe1
+local KEY_MOD_MAX = 0xffee
+
+local SESSION_PROPERTY = "semicolon_translator.session_id"
+local sessions = setmetatable({}, { __mode = "v" })
+local session_serial = 0
+
+-- Module-level shared dictionary caches (loaded lazily, at most once per process per path).
+local dict_cache = {
+    zh_en = {},
+    en_trans = {},
+    en_expand = {},
+}
+
+local DICT_FILES = {
+    zh_en = "chinese-english.dict",
+    en_trans = "english-translation.dict",
+    en_expand = "english-expansion.dict",
+}
+
+local SPECIAL_TAGS = {
+    "wanxiang_reverse",
+    "unicode",
+    "number",
+    "calculator",
+    "shijian",
+    "super_symbol",
+    "super_sym",
+    "super_emoji",
+    "super_sym_pre",
+    "super_emoji_pre",
+    "punct",
+    "email",
+    "url",
+}
+
+-- Productive Chinese particles stripped in order (1:1 with chineseenglish.cpp).
+local SUFFIX_RULES = {
+    { "的", 1 },
+    { "地", 1 },
+    { "得", 1 },
+    { "们", 1 },
+    { "了", 1 },
+    { "过", 1 },
+    { "着", 1 },
+    { "中", 2 },
+}
+
+local DEFAULTS = {
+    enabled = true,
+    dict_dir = "",
+    zh_en_enabled = true,
+    zh_en_max_candidates = 5,
+    zh_en_comment_max_meanings = 1,
+    en_expand_enabled = true,
+    en_expand_max_candidates = 10,
+    en_phonetic_enabled = true,
+    en_comment_enabled = true,
+    en_comment_max_meanings = 3,
+    en_comment_min_len = 2,
+}
+
+------------------------------------------------------------
+-- Pure Lua String & UTF-8 Helpers (LuaJIT 2.1 + Lua 5.5 safe)
+------------------------------------------------------------
+local function trim(s)
+    if type(s) ~= "string" or s == "" then return "" end
+    local len = #s
+    local i = 1
+    while i <= len do
+        local b = byte(s, i)
+        if b ~= 32 and b ~= 9 and b ~= 13 and b ~= 10 then break end
+        i = i + 1
+    end
+    local j = len
+    while j >= i do
+        local b = byte(s, j)
+        if b ~= 32 and b ~= 9 and b ~= 13 and b ~= 10 then break end
+        j = j - 1
+    end
+    if i > j then return "" end
+    if i == 1 and j == len then return s end
+    return sub(s, i, j)
+end
+
+-- ASCII-only lowercase + collapse whitespace runs (1:1 with englishexpansion.cpp).
+local function normalize_en_phrase(s)
+    if type(s) ~= "string" or s == "" then return "" end
+    local t = trim(s)
+    if t == "" then return "" end
+    if find(t, "%s%s") or find(t, "[\t\r\n]") then
+        t = gsub(t, "%s+", " ")
+    end
+    return lower(t)
+end
+
+-- ASCII-only lowercase + trim (1:1 with englishtranslation.cpp).
+local function normalize_en_word(s)
+    if type(s) ~= "string" or s == "" then return "" end
+    return lower(trim(s))
+end
+
+-- Fast check: pure ASCII English word/phrase (contains >= 1 ASCII letter,
+-- only [A-Za-z0-9' ._-] bytes). Rejects any UTF-8 Chinese byte on byte #1.
+local function is_ascii_english(s, min_letters)
+    if type(s) ~= "string" or s == "" then return false end
+    local len = #s
+    local letters = 0
+    local req = min_letters or 1
+    for i = 1, len do
+        local b = byte(s, i)
+        if b >= 0x80 then
+            return false
+        elseif (b >= 65 and b <= 90) or (b >= 97 and b <= 122) then
+            letters = letters + 1
+        elseif not (b == 32 or b == 39 or b == 45 or b == 46 or b == 95 or (b >= 48 and b <= 57)) then
+            return false
+        end
+    end
+    return letters >= req
+end
+
+local function is_han_codepoint(cp)
+    return (cp >= 0x4E00 and cp <= 0x9FFF)
+        or (cp >= 0x3400 and cp <= 0x4DBF)
+        or (cp >= 0x20000 and cp <= 0x2A6DF)
+        or (cp >= 0x2A700 and cp <= 0x2EE5F)
+        or (cp >= 0x30000 and cp <= 0x323AF)
+        or (cp >= 0xF900 and cp <= 0xFAFF)
+        or (cp >= 0x2F800 and cp <= 0x2FA1F)
+end
+
+local function contains_han(s)
+    if type(s) ~= "string" or s == "" then return false end
+    local i = 1
+    local n = #s
+    while i <= n do
+        local b1 = byte(s, i)
+        if b1 < 0x80 then
+            i = i + 1
+        elseif b1 < 0xE0 then
+            i = i + 2
+        elseif b1 <= 0xEF then
+            if i + 2 > n then return false end
+            local b2, b3 = byte(s, i + 1), byte(s, i + 2)
+            local cp = (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80)
+            if is_han_codepoint(cp) then return true end
+            i = i + 3
+        elseif b1 <= 0xF4 then
+            if i + 3 > n then return false end
+            local b2, b3, b4 = byte(s, i + 1), byte(s, i + 2), byte(s, i + 3)
+            local cp = (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80)
+            if is_han_codepoint(cp) then return true end
+            i = i + 4
+        else
+            return false
+        end
+    end
+    return false
+end
+
+-- Decodes valid UTF-8 byte offsets: offsets[1] = 1, ..., offsets[chars+1] = #s + 1.
+-- Returns nil if invalid UTF-8.
+local function utf8_offsets(s)
+    if type(s) ~= "string" then return nil, 0 end
+    local n = #s
+    local offsets = { 1 }
+    local count = 0
+    local i = 1
+    while i <= n do
+        local b1 = byte(s, i)
+        local step
+        if b1 < 0x80 then
+            step = 1
+        elseif b1 >= 0xC0 and b1 < 0xE0 then
+            step = 2
+        elseif b1 >= 0xE0 and b1 < 0xF0 then
+            step = 3
+        elseif b1 >= 0xF0 and b1 < 0xF8 then
+            step = 4
+        else
+            return nil, 0
+        end
+        if i + step - 1 > n then
+            return nil, 0
+        end
+        for k = 1, step - 1 do
+            local bk = byte(s, i + k)
+            if bk < 0x80 or bk > 0xBF then
+                return nil, 0
+            end
+        end
+        i = i + step
+        count = count + 1
+        offsets[count + 1] = i
+    end
+    return offsets, count
+end
+
+local function is_attributive_particle(ch)
+    return ch == "的" or ch == "地" or ch == "得"
+end
+
+local function is_absolute_path(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local b1 = byte(path, 1)
+    if b1 == 47 or b1 == 92 then return true end
+    return path:match("^[A-Za-z]:[/\\]") ~= nil
+end
+
+local function strip_trailing_sep(dir)
+    if type(dir) ~= "string" or dir == "" then return nil end
+    return (gsub(dir, "[/\\]+$", ""))
+end
+
+local function file_readable(path)
+    if not path or path == "" then return false end
+    local f = io.open(path, "r")
+    if not f then return false end
+    f:close()
+    return true
+end
+
+------------------------------------------------------------
+-- Config & Path Resolution (Zero Hardcoding)
+------------------------------------------------------------
+local function get_rime_dirs(opts)
+    local user_dir = opts and opts.user_data_dir or nil
+    local shared_dir = opts and opts.shared_data_dir or nil
+    if not user_dir and rime_api and rime_api.get_user_data_dir then
+        local ok, d = pcall(rime_api.get_user_data_dir)
+        if ok and type(d) == "string" and d ~= "" then
+            user_dir = d
+        end
+    end
+    if not shared_dir and rime_api and rime_api.get_shared_data_dir then
+        local ok, d = pcall(rime_api.get_shared_data_dir)
+        if ok and type(d) == "string" and d ~= "" then
+            shared_dir = d
+        end
+    end
+    return strip_trailing_sep(user_dir), strip_trailing_sep(shared_dir)
+end
+
+local function resolve_dict_path(filename, cfg, opts)
+    local user_dir, shared_dir = get_rime_dirs(opts)
+    local candidates = {}
+    local n = 0
+    local function add(p)
+        if p and p ~= "" then
+            n = n + 1
+            candidates[n] = p
+        end
+    end
+
+    local custom_dir = cfg and trim(cfg.dict_dir or "") or ""
+    if custom_dir ~= "" then
+        local clean = strip_trailing_sep(custom_dir)
+        if is_absolute_path(clean) then
+            add(clean .. "/" .. filename)
+        elseif user_dir then
+            add(user_dir .. "/" .. clean .. "/" .. filename)
+        end
+    end
+
+    if user_dir then
+        add(user_dir .. "/dicts/" .. filename)
+        add(user_dir .. "/opencc/" .. filename)
+        add(user_dir .. "/" .. filename)
+    end
+    if shared_dir and shared_dir ~= user_dir then
+        add(shared_dir .. "/dicts/" .. filename)
+        add(shared_dir .. "/" .. filename)
+    end
+
+    for i = 1, n do
+        if file_readable(candidates[i]) then
+            return candidates[i]
+        end
+    end
+    return nil
+end
+
+local function read_bool(config, path, fallback)
+    if not config or not config.get_bool then return fallback end
+    local ok, v = pcall(config.get_bool, config, path)
+    if not ok or v == nil then return fallback end
+    return v
+end
+
+local function read_int(config, path, fallback, lo, hi)
+    if not config then return fallback end
+    local v = nil
+    if config.get_int then
+        local ok, iv = pcall(config.get_int, config, path)
+        if ok and type(iv) == "number" then v = iv end
+    end
+    if v == nil and config.get_double then
+        local ok, dv = pcall(config.get_double, config, path)
+        if ok and type(dv) == "number" then v = dv end
+    end
+    if v == nil then return fallback end
+    v = floor(v + 0.5)
+    if lo and v < lo then v = lo end
+    if hi and v > hi then v = hi end
+    return v
+end
+
+local function read_string(config, path, fallback)
+    if not config or not config.get_string then return fallback end
+    local ok, v = pcall(config.get_string, config, path)
+    if not ok or type(v) ~= "string" then return fallback end
+    return v
+end
+
+local function load_config(config)
+    local cfg = {}
+    for k, v in pairs(DEFAULTS) do
+        cfg[k] = v
+    end
+    if not config then return cfg end
+
+    cfg.enabled = read_bool(config, "semicolon_translator/enabled", DEFAULTS.enabled)
+    cfg.dict_dir = read_string(config, "semicolon_translator/dict_dir", DEFAULTS.dict_dir)
+    cfg.zh_en_enabled = read_bool(config, "semicolon_translator/zh_en_enabled", DEFAULTS.zh_en_enabled)
+    cfg.zh_en_max_candidates = read_int(config, "semicolon_translator/zh_en_max_candidates", DEFAULTS.zh_en_max_candidates, 1, 20)
+    cfg.zh_en_comment_max_meanings = read_int(config, "semicolon_translator/zh_en_comment_max_meanings", DEFAULTS.zh_en_comment_max_meanings, 0, 3)
+    cfg.en_expand_enabled = read_bool(config, "semicolon_translator/en_expand_enabled", DEFAULTS.en_expand_enabled)
+    cfg.en_expand_max_candidates = read_int(config, "semicolon_translator/en_expand_max_candidates", DEFAULTS.en_expand_max_candidates, 1, 20)
+    cfg.en_phonetic_enabled = read_bool(config, "semicolon_translator/en_phonetic_enabled", DEFAULTS.en_phonetic_enabled)
+    cfg.en_comment_enabled = read_bool(config, "semicolon_translator/en_comment_enabled", DEFAULTS.en_comment_enabled)
+    cfg.en_comment_max_meanings = read_int(config, "semicolon_translator/en_comment_max_meanings", DEFAULTS.en_comment_max_meanings, 1, 3)
+    cfg.en_comment_min_len = read_int(config, "semicolon_translator/en_comment_min_len", DEFAULTS.en_comment_min_len, 1, 10)
+    return cfg
+end
+
+------------------------------------------------------------
+-- Compact Lazy Dictionaries (Flat String Storage, O(1) Lookup)
+------------------------------------------------------------
+local Dicts = {}
+
+function Dicts.clear_cache()
+    dict_cache.zh_en = {}
+    dict_cache.en_trans = {}
+    dict_cache.en_expand = {}
+end
+
+-- Load chinese-english.dict: chinese<TAB>english
+function Dicts.load_zh_en(path)
+    if not path then return nil end
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local content = f:read("*a")
+    f:close()
+    if not content then return nil end
+
+    local map = {}
+    local pos = 1
+    local len = #content
+    local entries = 0
+
+    while pos <= len do
+        local nl = find(content, "\n", pos, true)
+        local line_end = nl and (nl - 1) or len
+        if line_end >= pos and byte(content, line_end) == 13 then
+            line_end = line_end - 1
+        end
+        if line_end >= pos and byte(content, pos) ~= 35 then -- not '#'
+            local tab = find(content, "\t", pos, true)
+            if tab and tab <= line_end then
+                -- Ignore malformed rows with >1 tab (matches chineseenglish.cpp)
+                local tab2 = find(content, "\t", tab + 1, true)
+                if not tab2 or tab2 > line_end then
+                    local zh = trim(sub(content, pos, tab - 1))
+                    local en = trim(sub(content, tab + 1, line_end))
+                    if zh ~= "" and en ~= "" then
+                        local prev = map[zh]
+                        if prev == nil then
+                            map[zh] = en
+                            entries = entries + 1
+                        else
+                            map[zh] = prev .. "\n" .. en
+                        end
+                    end
+                end
+            end
+        end
+        if not nl then break end
+        pos = nl + 1
+    end
+
+    return {
+        map = map,
+        size = entries,
+        path = path,
+    }
+end
+
+-- Exact lookup returning deduplicated array of English candidates (in file order), or nil.
+function Dicts.lookup_zh_en_exact(dict, chinese)
+    if not dict or not dict.map or not chinese or chinese == "" then
+        return nil
+    end
+    local raw = dict.map[chinese]
+    if not raw then return nil end
+    if not find(raw, "\n", 1, true) then
+        return { raw }
+    end
+    local res = {}
+    local seen = {}
+    local n = 0
+    local pos = 1
+    local len = #raw
+    while pos <= len do
+        local nl = find(raw, "\n", pos, true)
+        local item = nl and sub(raw, pos, nl - 1) or sub(raw, pos)
+        if item ~= "" and not seen[item] then
+            seen[item] = true
+            n = n + 1
+            res[n] = item
+        end
+        if not nl then break end
+        pos = nl + 1
+    end
+    return n > 0 and res or nil
+end
+
+-- Best-match lookup (1:1 port of ChineseEnglishDictionary::lookupBest):
+-- 1) exact match
+-- 2) strip up to 3 productive particles (的/地/得/们/了/过/着/中)
+-- 3) longest dictionary span (>= 2 chars), preferring span followed by 的/地/得
+function Dicts.lookup_zh_en_best(dict, chinese)
+    if not dict or not chinese or chinese == "" then
+        return nil
+    end
+    local exact = Dicts.lookup_zh_en_exact(dict, chinese)
+    if exact then
+        return { candidates = exact, matched = chinese }
+    end
+
+    local normalized = chinese
+    for _ = 1, 3 do
+        local stripped = false
+        for r = 1, #SUFFIX_RULES do
+            local rule = SUFFIX_RULES[r]
+            local suffix = rule[1]
+            local min_chars = rule[2]
+            local slen = #suffix
+            if #normalized > slen and sub(normalized, -slen) == suffix then
+                local base = sub(normalized, 1, #normalized - slen)
+                local _, chars = utf8_offsets(base)
+                if chars >= min_chars then
+                    normalized = base
+                    stripped = true
+                    local hit = Dicts.lookup_zh_en_exact(dict, normalized)
+                    if hit then
+                        return { candidates = hit, matched = normalized }
+                    end
+                    break
+                end
+            end
+        end
+        if not stripped then break end
+    end
+
+    local offsets, chars = utf8_offsets(normalized)
+    if not offsets or chars <= 2 then
+        return nil
+    end
+
+    for length = chars - 1, 2, -1 do
+        local first_match = nil
+        for start_idx = 1, chars - length + 1 do
+            local end_idx = start_idx + length
+            local span = sub(normalized, offsets[start_idx], offsets[end_idx] - 1)
+            local hit = Dicts.lookup_zh_en_exact(dict, span)
+            if hit then
+                local match_obj = { candidates = hit, matched = span }
+                if end_idx <= chars then
+                    local following = sub(normalized, offsets[end_idx], offsets[end_idx + 1] - 1)
+                    if is_attributive_particle(following) then
+                        return match_obj
+                    end
+                end
+                if not first_match then
+                    first_match = match_obj
+                end
+            end
+        end
+        if first_match then
+            return first_match
+        end
+    end
+
+    return nil
+end
+
+-- Load english-translation.dict: english<TAB>label<TAB>meanings[<TAB>phonetic] (or legacy 2-col)
+function Dicts.load_en_trans(path)
+    if not path then return nil end
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local content = f:read("*a")
+    f:close()
+    if not content then return nil end
+
+    local map = {}
+    local pos = 1
+    local len = #content
+    local entries = 0
+
+    while pos <= len do
+        local nl = find(content, "\n", pos, true)
+        local line_end = nl and (nl - 1) or len
+        if line_end >= pos and byte(content, line_end) == 13 then
+            line_end = line_end - 1
+        end
+        if line_end >= pos and byte(content, pos) ~= 35 then
+            local tab = find(content, "\t", pos, true)
+            if tab and tab <= line_end then
+                local word = normalize_en_word(sub(content, pos, tab - 1))
+                if word ~= "" and tab < line_end then
+                    local rest = sub(content, tab + 1, line_end)
+                    local prev = map[word]
+                    if prev == nil then
+                        map[word] = rest
+                        entries = entries + 1
+                    else
+                        map[word] = prev .. "\n" .. rest
+                    end
+                end
+            end
+        end
+        if not nl then break end
+        pos = nl + 1
+    end
+
+    return {
+        map = map,
+        parsed = {},
+        parsed_count = 0,
+        size = entries,
+        path = path,
+    }
+end
+
+local function parse_en_trans_raw(raw)
+    local meanings = {}
+    local seen = {}
+    local mcount = 0
+    local phonetic = ""
+
+    local pos = 1
+    local len = #raw
+    while pos <= len do
+        local nl = find(raw, "\n", pos, true)
+        local line_end = nl and (nl - 1) or len
+        local row = sub(raw, pos, line_end)
+
+        local label = ""
+        local translation = ""
+        local row_phonetic = ""
+
+        local t1 = find(row, "\t", 1, true)
+        if not t1 then
+            translation = trim(row)
+        else
+            label = trim(sub(row, 1, t1 - 1))
+            local t2 = find(row, "\t", t1 + 1, true)
+            if not t2 then
+                translation = trim(sub(row, t1 + 1))
+            else
+                translation = trim(sub(row, t1 + 1, t2 - 1))
+                row_phonetic = trim(sub(row, t2 + 1))
+            end
+        end
+
+        if translation ~= "" then
+            if phonetic == "" and row_phonetic ~= "" then
+                phonetic = row_phonetic
+            end
+            local dedupe_key = label .. "\0" .. translation
+            if not seen[dedupe_key] then
+                seen[dedupe_key] = true
+                mcount = mcount + 1
+                meanings[mcount] = {
+                    label = label,
+                    translation = translation,
+                }
+            end
+        end
+
+        if not nl then break end
+        pos = nl + 1
+    end
+
+    if mcount == 0 and phonetic == "" then
+        return nil
+    end
+    return {
+        meanings = meanings,
+        phonetic = phonetic,
+    }
+end
+
+function Dicts.lookup_en_trans(dict, word)
+    if not dict or not dict.map or not word or word == "" then
+        return nil
+    end
+    local key = normalize_en_word(word)
+    if key == "" then return nil end
+
+    local cached = dict.parsed[key]
+    if cached ~= nil then
+        return cached or nil
+    end
+
+    local raw = dict.map[key]
+    if not raw then
+        return nil
+    end
+
+    local entry = parse_en_trans_raw(raw)
+    if dict.parsed_count >= 512 then
+        dict.parsed = {}
+        dict.parsed_count = 0
+    end
+    dict.parsed[key] = entry or false
+    dict.parsed_count = dict.parsed_count + 1
+    return entry
+end
+
+function Dicts.format_meaning(m)
+    if not m or not m.translation or m.translation == "" then
+        return ""
+    end
+    if not m.label or m.label == "" then
+        return m.translation
+    end
+    return m.label .. " " .. m.translation
+end
+
+function Dicts.format_en_comment(entry, max_meanings)
+    if not entry or not entry.meanings or #entry.meanings == 0 then
+        return ""
+    end
+    local lim = max_meanings or 3
+    if lim <= 0 then return "" end
+    local count = min(lim, #entry.meanings)
+    local parts = {}
+    for i = 1, count do
+        parts[i] = Dicts.format_meaning(entry.meanings[i])
+    end
+    return "(" .. concat(parts, "；") .. ")"
+end
+
+-- Load english-expansion.dict: source<TAB>candidate<TAB>label
+function Dicts.load_en_expand(path)
+    if not path then return nil end
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local content = f:read("*a")
+    f:close()
+    if not content then return nil end
+
+    local map = {}
+    local phrase_prefixes = {}
+    local phrase_seen = {}
+    local pos = 1
+    local len = #content
+    local entries = 0
+
+    while pos <= len do
+        local nl = find(content, "\n", pos, true)
+        local line_end = nl and (nl - 1) or len
+        if line_end >= pos and byte(content, line_end) == 13 then
+            line_end = line_end - 1
+        end
+        if line_end >= pos and byte(content, pos) ~= 35 then
+            local t1 = find(content, "\t", pos, true)
+            if t1 and t1 <= line_end then
+                local t2 = find(content, "\t", t1 + 1, true)
+                if t2 and t2 < line_end and t1 > pos and t2 > t1 + 1 then
+                    local raw_src = sub(content, pos, t1 - 1)
+                    local src
+                    local b_first = byte(raw_src, 1)
+                    local b_last = byte(raw_src, #raw_src)
+                    if b_first ~= 32 and b_last ~= 32 and not find(raw_src, "  ", 1, true) then
+                        src = lower(raw_src)
+                    else
+                        src = normalize_en_phrase(raw_src)
+                    end
+                    if src ~= "" then
+                        local row = sub(content, t1 + 1, line_end)
+                        local prev = map[src]
+                        if prev == nil then
+                            map[src] = row
+                            entries = entries + 1
+                        else
+                            map[src] = prev .. "\n" .. row
+                        end
+                        -- Multi-word abbreviation phrase prefix index (matches englishexpansion.cpp).
+                        -- Check UTF-8 lead bytes of "缩" (0xE7 0xBC 0xA9) directly at t2+1 to avoid allocation.
+                        local lb1 = byte(content, t2 + 1)
+                        if lb1 == 0xE7 and sub(content, t2 + 1, t2 + 3) == "缩"
+                            and find(src, " ", 1, true) and not phrase_seen[src]
+                        then
+                            phrase_seen[src] = true
+                            local sp = find(src, " ", 1, true)
+                            while sp do
+                                local pfx = sub(src, 1, sp - 1)
+                                local list = phrase_prefixes[pfx]
+                                if not list then
+                                    phrase_prefixes[pfx] = { src }
+                                else
+                                    list[#list + 1] = src
+                                end
+                                sp = find(src, " ", sp + 1, true)
+                            end
+                            local list = phrase_prefixes[src]
+                            if not list then
+                                phrase_prefixes[src] = { src }
+                            else
+                                list[#list + 1] = src
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if not nl then break end
+        pos = nl + 1
+    end
+
+    return {
+        map = map,
+        phrase_prefixes = phrase_prefixes,
+        size = entries,
+        path = path,
+    }
+end
+
+function Dicts.lookup_en_expand(dict, source)
+    if not dict or not dict.map or not source or source == "" then
+        return nil
+    end
+    local key = normalize_en_phrase(source)
+    if key == "" then return nil end
+    local raw = dict.map[key]
+    if not raw then return nil end
+
+    local res = {}
+    local seen = {}
+    local n = 0
+    local pos = 1
+    local len = #raw
+    while pos <= len do
+        local nl = find(raw, "\n", pos, true)
+        local row = nl and sub(raw, pos, nl - 1) or sub(raw, pos)
+        local t = find(row, "\t", 1, true)
+        if t then
+            local val = trim(sub(row, 1, t - 1))
+            local lbl = trim(sub(row, t + 1))
+            if val ~= "" and lbl ~= "" and not seen[val] then
+                seen[val] = true
+                n = n + 1
+                res[n] = { value = val, label = lbl }
+            end
+        end
+        if not nl then break end
+        pos = nl + 1
+    end
+    return n > 0 and res or nil
+end
+
+function Dicts.complete_en_phrase(dict, prefix, maximum)
+    if not dict or not dict.phrase_prefixes or not prefix or prefix == "" then
+        return nil
+    end
+    local lim = maximum or 5
+    if lim <= 0 then return nil end
+    local key = normalize_en_phrase(prefix)
+    local phrases = dict.phrase_prefixes[key]
+    if not phrases then return nil end
+
+    local res = {}
+    local n = 0
+    for i = 1, #phrases do
+        local phrase = phrases[i]
+        if phrase ~= key then
+            local hint = ""
+            local exps = Dicts.lookup_en_expand(dict, phrase)
+            if exps and exps[1] then
+                hint = exps[1].value
+            end
+            n = n + 1
+            res[n] = { phrase = phrase, hint = hint }
+            if n >= lim then break end
+        end
+    end
+    return n > 0 and res or nil
+end
+
+-- Lazy per-process loader with negative-cache guard against missing files.
+local function get_dict(s, kind)
+    local loaded_key = "_dict_" .. kind
+    local local_ref = s[loaded_key]
+    if local_ref ~= nil then
+        return local_ref or nil
+    end
+
+    local path = resolve_dict_path(DICT_FILES[kind], s.cfg, s.opts)
+    if not path then
+        s[loaded_key] = false
+        return nil
+    end
+
+    local cache_bucket = dict_cache[kind]
+    local cached = cache_bucket[path]
+    if cached ~= nil then
+        s[loaded_key] = cached or false
+        return cached or nil
+    end
+
+    local loaded = nil
+    if kind == "zh_en" then
+        loaded = Dicts.load_zh_en(path)
+    elseif kind == "en_trans" then
+        loaded = Dicts.load_en_trans(path)
+    elseif kind == "en_expand" then
+        loaded = Dicts.load_en_expand(path)
+    end
+
+    cache_bucket[path] = loaded or false
+    s[loaded_key] = loaded or false
+    return loaded
+end
+
+------------------------------------------------------------
+-- Core State Machine & Overlay Builders
+------------------------------------------------------------
+local Core = {}
+
+function Core.new_state(cfg, opts)
+    local resolved = {}
+    for k, v in pairs(DEFAULTS) do
+        resolved[k] = v
+    end
+    if cfg then
+        for k, v in pairs(cfg) do
+            resolved[k] = v
+        end
+    end
+    return {
+        cfg = resolved,
+        opts = opts or {},
+        overlay = nil,
+        refreshing = false,
+        _dict_zh_en = nil,
+        _dict_en_trans = nil,
+        _dict_en_expand = nil,
+    }
+end
+
+function Core.build_zh_en_overlay(s, source, seg_start, seg_end, preedit, source_index)
+    local cfg = s.cfg
+    local zh_dict = get_dict(s, "zh_en")
+    local match = zh_dict and Dicts.lookup_zh_en_best(zh_dict, source) or nil
+
+    if not match or not match.candidates or #match.candidates == 0 then
+        return {
+            mode = "miss",
+            source = source,
+            source_index = source_index or 0,
+            start = seg_start,
+            _end = seg_end,
+            preedit = preedit,
+            prompt = "〔英译·" .. source .. "：无匹配，Esc/退格/; 返回〕",
+            items = {
+                {
+                    text = source,
+                    comment = "(无匹配 · Esc/; 返回)",
+                    type = "semicolon_miss",
+                },
+            },
+        }
+    end
+
+    local en_dict = (cfg.zh_en_comment_max_meanings > 0) and get_dict(s, "en_trans") or nil
+    local max_n = min(#match.candidates, cfg.zh_en_max_candidates)
+    local items = {}
+    for i = 1, max_n do
+        local word = match.candidates[i]
+        local comment = ""
+        if en_dict and cfg.zh_en_comment_max_meanings > 0 then
+            local entry = Dicts.lookup_en_trans(en_dict, word)
+            if entry then
+                comment = Dicts.format_en_comment(entry, cfg.zh_en_comment_max_meanings)
+            end
+        end
+        if comment == "" then
+            comment = "(英译·" .. match.matched .. ")"
+        end
+        items[i] = {
+            text = word,
+            comment = comment,
+            type = "semicolon_zh_en",
+        }
+    end
+
+    local prompt
+    if match.matched == source then
+        prompt = "〔英译·" .. source .. "〕"
+    else
+        prompt = "〔英译·" .. source .. "→" .. match.matched .. "〕"
+    end
+
+    return {
+        mode = "zh_en",
+        source = source,
+        matched = match.matched,
+        source_index = source_index or 0,
+        start = seg_start,
+        _end = seg_end,
+        preedit = preedit,
+        prompt = prompt,
+        items = items,
+    }
+end
+
+function Core.build_en_expand_overlay(s, raw_source, seg_start, seg_end, preedit, source_index)
+    local cfg = s.cfg
+    local lead_space = raw_source:match("^(%s+)") or ""
+    local clean_source = trim(raw_source)
+
+    local ee_dict = get_dict(s, "en_expand")
+    local et_dict = get_dict(s, "en_trans")
+
+    local expansions = ee_dict and Dicts.lookup_en_expand(ee_dict, clean_source) or nil
+    local trans = et_dict and Dicts.lookup_en_trans(et_dict, clean_source) or nil
+    local completions = nil
+    if (not expansions or #expansions == 0) and ee_dict then
+        completions = Dicts.complete_en_phrase(ee_dict, clean_source, cfg.en_expand_max_candidates)
+    end
+
+    local phonetic = (cfg.en_phonetic_enabled and trans and trans.phonetic ~= "") and trans.phonetic or ""
+    local brief_meaning = ""
+    if trans and trans.meanings and #trans.meanings > 0 then
+        brief_meaning = Dicts.format_meaning(trans.meanings[1])
+    end
+
+    local has_expansions = expansions and #expansions > 0
+    local has_completions = completions and #completions > 0
+    local has_trans_info = (phonetic ~= "") or (brief_meaning ~= "")
+
+    if not has_expansions and not has_completions and not has_trans_info then
+        return {
+            mode = "miss",
+            source = raw_source,
+            source_index = source_index or 0,
+            start = seg_start,
+            _end = seg_end,
+            preedit = preedit,
+            prompt = "〔" .. clean_source .. "：无展开/释义，Esc/退格/; 返回〕",
+            items = {
+                {
+                    text = raw_source,
+                    comment = "(无匹配 · Esc/; 返回)",
+                    type = "semicolon_miss",
+                },
+            },
+        }
+    end
+
+    local header_parts = { clean_source }
+    if phonetic ~= "" then
+        header_parts[#header_parts + 1] = "/" .. phonetic .. "/"
+    end
+    if brief_meaning ~= "" then
+        header_parts[#header_parts + 1] = brief_meaning
+    end
+    local prompt = "〔" .. concat(header_parts, " ") .. "〕"
+
+    local items = {}
+    if has_expansions then
+        local max_n = min(#expansions, cfg.en_expand_max_candidates)
+        for i = 1, max_n do
+            local exp = expansions[i]
+            items[i] = {
+                text = lead_space .. exp.value,
+                comment = "(" .. exp.label .. ")",
+                type = "semicolon_en_expand",
+            }
+        end
+    elseif has_completions then
+        local max_n = min(#completions, cfg.en_expand_max_candidates)
+        for i = 1, max_n do
+            local comp = completions[i]
+            local cmt = (comp.hint ~= "") and ("(短语·" .. comp.hint .. ")") or "(短语)"
+            items[i] = {
+                text = lead_space .. comp.phrase,
+                comment = cmt,
+                type = "semicolon_en_expand",
+            }
+        end
+    else
+        local full_meaning = trans and Dicts.format_en_comment(trans, cfg.en_comment_max_meanings) or ""
+        local cmt = (full_meaning ~= "") and ("(原词 · " .. sub(full_meaning, 2, -2) .. ")") or "(原词)"
+        items[1] = {
+            text = raw_source,
+            comment = cmt,
+            type = "semicolon_en_expand",
+        }
+    end
+
+    return {
+        mode = "en_expand",
+        source = raw_source,
+        clean_source = clean_source,
+        phonetic = phonetic,
+        source_index = source_index or 0,
+        start = seg_start,
+        _end = seg_end,
+        preedit = preedit,
+        prompt = prompt,
+        items = items,
+    }
+end
+
+function Core.annotate_english_comment(s, text, existing_comment)
+    local cfg = s.cfg
+    if not cfg.enabled or not cfg.en_comment_enabled then
+        return nil
+    end
+    if type(text) ~= "string" or #text < cfg.en_comment_min_len then
+        return nil
+    end
+    -- Only annotate when existing comment is empty or Wanxiang's placeholder "~".
+    if existing_comment and existing_comment ~= "" and existing_comment ~= "~" and trim(existing_comment) ~= "" then
+        return nil
+    end
+    -- Fast ASCII-only check: Chinese candidates reject on byte #1 with zero allocation.
+    if not is_ascii_english(text, cfg.en_comment_min_len) then
+        return nil
+    end
+    local clean = trim(text)
+    if #clean < cfg.en_comment_min_len then
+        return nil
+    end
+    local et_dict = get_dict(s, "en_trans")
+    if not et_dict then
+        return nil
+    end
+    local entry = Dicts.lookup_en_trans(et_dict, clean)
+    if not entry or #entry.meanings == 0 then
+        return nil
+    end
+    local cmt = Dicts.format_en_comment(entry, cfg.en_comment_max_meanings)
+    if cmt == "" then return nil end
+    return cmt
+end
+
+------------------------------------------------------------
+-- Rime Context & Key Helpers
+------------------------------------------------------------
+local function key_mods(key)
+    if key.ctrl and key.alt and key.super and key.shift then
+        return key:ctrl() == true, key:alt() == true, key:super() == true, key:shift() == true
+    end
+    local mods = key.modifier or 0
+    local shift = (floor(mods / 1) % 2) == 1
+    local ctrl = (floor(mods / 4) % 2) == 1
+    local alt = (floor(mods / 8) % 2) == 1
+    local super = (floor(mods / 64) % 2) == 1
+    return ctrl, alt, super, shift
+end
+
+local function is_special_context(ctx)
+    if not ctx then return true end
+    if ctx.get_option and ctx:get_option("ascii_mode") then
+        return true
+    end
+    local code = ctx.input or ""
+    if code == "" then return true end
+    local b1 = byte(code, 1)
+    -- Skip Wanxiang reverse lookup (`) and command/symbol (/) prefixes strictly.
+    if b1 == 96 or b1 == 47 then
+        return true
+    end
+    local comp = ctx.composition
+    if not comp or (comp.empty and comp:empty()) then
+        return false
+    end
+    local seg = comp.back and comp:back() or nil
+    if not seg or not seg.has_tag then return false end
+    for i = 1, #SPECIAL_TAGS do
+        if seg:has_tag(SPECIAL_TAGS[i]) then
+            return true
+        end
+    end
+    return false
+end
+
+local function is_overlay_nav_or_select_key(code, ctrl, alt, super, shift)
+    if ctrl or alt or super then
+        return false
+    end
+    if code == KEY_TAB or code == KEY_ISO_LEFT_TAB then
+        return true
+    end
+    if not shift then
+        if code == KEY_SPACE
+            or (code >= 0x30 and code <= 0x39)
+            or (code >= KEY_KP_0 and code <= KEY_KP_9)
+            or code == KEY_UP
+            or code == KEY_DOWN
+            or code == KEY_PAGE_UP
+            or code == KEY_PAGE_DOWN
+            or code == KEY_HOME
+            or code == KEY_END
+            or code == KEY_MINUS
+            or code == KEY_EQUAL
+        then
+            return true
+        end
+    end
+    return false
+end
+
+local function get_highlighted_candidate(ctx)
+    if not ctx then return nil, nil, 0 end
+    local comp = ctx.composition
+    local seg = (comp and not comp:empty() and comp.back) and comp:back() or nil
+    local sel_idx = (seg and tonumber(seg.selected_index)) or 0
+
+    local cand = nil
+    if ctx.get_selected_candidate then
+        local ok, c = pcall(ctx.get_selected_candidate, ctx)
+        if ok and c then cand = c end
+    end
+    if not cand and seg and seg.menu then
+        local ok_empty, is_empty = pcall(seg.menu.empty, seg.menu)
+        if ok_empty and not is_empty then
+            pcall(seg.menu.prepare, seg.menu, sel_idx + 1)
+            local ok_c, c = pcall(seg.menu.get_candidate_at, seg.menu, sel_idx)
+            if ok_c and c then cand = c end
+        end
+    end
+    return cand, seg, sel_idx
+end
+
+local function clear_overlay_prompt(ctx, overlay)
+    if not ctx or not overlay then return end
+    local comp = ctx.composition
+    if not comp or (comp.empty and comp:empty()) then return end
+    local seg = comp.back and comp:back() or nil
+    if seg and seg.prompt == overlay.prompt then
+        pcall(function() seg.prompt = "" end)
+    end
+end
+
+local function refresh_composition_safe(s, ctx)
+    if not ctx or not ctx.refresh_non_confirmed_composition then return end
+    s.refreshing = true
+    pcall(ctx.refresh_non_confirmed_composition, ctx)
+    s.refreshing = false
+end
+
+local function restore_highlight_safe(ctx, index)
+    if not ctx or not index or index <= 0 then return end
+    if ctx.highlight then
+        pcall(ctx.highlight, ctx, index)
+    else
+        local comp = ctx.composition
+        local seg = (comp and not comp:empty() and comp.back) and comp:back() or nil
+        if seg then
+            pcall(function() seg.selected_index = index end)
+        end
+    end
+end
+
+function Core.exit_overlay(s, ctx, restore_cursor)
+    local ov = s.overlay
+    if not ov then return false end
+    local old_idx = ov.source_index
+    s.overlay = nil
+    clear_overlay_prompt(ctx, ov)
+    refresh_composition_safe(s, ctx)
+    if restore_cursor and old_idx and old_idx > 0 then
+        restore_highlight_safe(ctx, old_idx)
+    end
+    return true
+end
+
+function Core.try_open_overlay(s, ctx)
+    local cfg = s.cfg
+    if not cfg.enabled or not ctx then return false end
+    if not (ctx.is_composing and ctx:is_composing()) then return false end
+    local full_input = ctx.input or ""
+    if full_input == "" then return false end
+    if is_special_context(ctx) then return false end
+
+    local cand, seg, sel_idx = get_highlighted_candidate(ctx)
+    local seg_start = (cand and cand.start) or (seg and seg.start) or 0
+    local seg_end = (cand and cand._end) or (seg and seg._end) or #full_input
+    local cand_text = cand and cand.text or ""
+    local preedit = (cand and cand.preedit and cand.preedit ~= "") and cand.preedit or full_input
+
+    local trimmed = trim(cand_text)
+    local overlay = nil
+
+    if trimmed ~= "" and is_ascii_english(trimmed, 1) then
+        if cfg.en_expand_enabled then
+            overlay = Core.build_en_expand_overlay(s, cand_text, seg_start, seg_end, preedit, sel_idx)
+        end
+    elseif trimmed ~= "" and contains_han(trimmed) then
+        if cfg.zh_en_enabled then
+            overlay = Core.build_zh_en_overlay(s, trimmed, seg_start, seg_end, preedit, sel_idx)
+        end
+    elseif is_ascii_english(full_input, 1) then
+        if cfg.en_expand_enabled then
+            overlay = Core.build_en_expand_overlay(s, full_input, seg_start, seg_end, full_input, sel_idx)
+        end
+    end
+
+    if not overlay then
+        return false
+    end
+
+    overlay.input = full_input
+    s.overlay = overlay
+    refresh_composition_safe(s, ctx)
+    return true
+end
+
+function Core.on_key(s, key, ctx)
+    if not s or not s.cfg.enabled or not key or not ctx then
+        return K_NOOP
+    end
+    if key.release and key:release() then
+        return K_NOOP
+    end
+
+    local code = key.keycode or 0
+    -- Ignore standalone modifier presses.
+    if code >= KEY_MOD_MIN and code <= KEY_MOD_MAX then
+        return K_NOOP
+    end
+
+    local ctrl, alt, super, shift = key_mods(key)
+    local plain = not ctrl and not alt and not super and not shift
+
+    -- Active overlay mode handling.
+    if s.overlay then
+        local composing = (ctx.is_composing and ctx:is_composing()) == true
+        local full_input = ctx.input or ""
+        if not composing or full_input ~= s.overlay.input then
+            Core.exit_overlay(s, ctx, false)
+        else
+            -- Escape, BackSpace, or ';' exits overlay immediately without losing preedit input.
+            if plain and (code == KEY_ESCAPE or code == KEY_BACKSPACE or code == KEY_SEMICOLON) then
+                Core.exit_overlay(s, ctx, true)
+                return K_ACCEPTED
+            end
+            -- Selection and navigation operate natively on the overlay candidate list.
+            if is_overlay_nav_or_select_key(code, ctrl, alt, super, shift) then
+                return K_NOOP
+            end
+            -- Any other key restores the underlying candidate page first, then processes normally.
+            Core.exit_overlay(s, ctx, false)
+            return K_NOOP
+        end
+    end
+
+    -- Trigger on plain ';' while composing. Empty/non-composing ';' always passes through!
+    if plain and code == KEY_SEMICOLON then
+        if Core.try_open_overlay(s, ctx) then
+            return K_ACCEPTED
+        end
+    end
+
+    return K_NOOP
+end
+
+function Core.on_update(s, ctx)
+    if not s or s.refreshing or not s.overlay or not ctx then
+        return
+    end
+    local composing = (ctx.is_composing and ctx:is_composing()) == true
+    local full_input = ctx.input or ""
+    if not composing or full_input ~= s.overlay.input then
+        local ov = s.overlay
+        s.overlay = nil
+        clear_overlay_prompt(ctx, ov)
+        return
+    end
+    -- Partial segment selection confirmed our segment and advanced seg.start: exit overlay cleanly.
+    local comp = ctx.composition
+    local seg = (comp and not comp:empty() and comp.back) and comp:back() or nil
+    if seg and seg.start ~= s.overlay.start then
+        local ov = s.overlay
+        s.overlay = nil
+        clear_overlay_prompt(ctx, ov)
+    end
+end
+
+function Core.on_commit(s)
+    if s then
+        s.overlay = nil
+    end
+end
+
+------------------------------------------------------------
+-- Rime Session Attachment
+------------------------------------------------------------
+local function attach_or_create_state(env)
+    local engine = env and env.engine
+    local ctx = engine and engine.context
+    local schema = engine and engine.schema
+    local config = schema and schema.config
+
+    local id = ctx and ctx.get_property and ctx:get_property(SESSION_PROPERTY) or nil
+    local s = (id and id ~= "") and sessions[id] or nil
+    if not s then
+        if not id or id == "" then
+            session_serial = session_serial + 1
+            id = tostring(session_serial)
+            if ctx and ctx.set_property then
+                ctx:set_property(SESSION_PROPERTY, id)
+            end
+        end
+        s = Core.new_state(load_config(config))
+        s.id = id
+        sessions[id] = s
+    else
+        s.cfg = load_config(config)
+    end
+    env.state = s
+    return s
+end
+
+------------------------------------------------------------
+-- Rime Processor (P)
+------------------------------------------------------------
+local P = {}
+
+function P.init(env)
+    pcall(function()
+        local s = attach_or_create_state(env)
+        local ctx = env.engine and env.engine.context
+        if ctx and ctx.commit_notifier then
+            env._commit_conn = ctx.commit_notifier:connect(function()
+                pcall(Core.on_commit, s)
+            end)
+        end
+        if ctx and ctx.update_notifier then
+            env._update_conn = ctx.update_notifier:connect(function(c)
+                pcall(Core.on_update, s, c)
+            end)
+        end
+    end)
+end
+
+function P.func(key, env)
+    local s = env and env.state
+    local ctx = env and env.engine and env.engine.context
+    if not s or not ctx then return K_NOOP end
+    local ok, res = pcall(Core.on_key, s, key, ctx)
+    if ok and res ~= nil then
+        return res
+    end
+    return K_NOOP
+end
+
+function P.fini(env)
+    pcall(function()
+        if env._commit_conn then
+            env._commit_conn:disconnect()
+            env._commit_conn = nil
+        end
+        if env._update_conn then
+            env._update_conn:disconnect()
+            env._update_conn = nil
+        end
+        local s = env.state
+        if s and sessions[s.id] == s then
+            sessions[s.id] = nil
+        end
+        env.state = nil
+    end)
+end
+
+------------------------------------------------------------
+-- Rime Filter (F)
+------------------------------------------------------------
+local F = {}
+
+function F.init(env)
+    pcall(attach_or_create_state, env)
+end
+
+function F.func(input, env)
+    local s = env and env.state
+    local ctx = env and env.engine and env.engine.context
+    if not s or not s.cfg.enabled then
+        for cand in input:iter() do
+            yield(cand)
+        end
+        return
+    end
+
+    -- 1. Active ';' overlay mode: replace candidate list directly with overlay items.
+    local ov = s.overlay
+    if ov and ctx and (ctx.input or "") == ov.input then
+        local comp = ctx.composition
+        local seg = (comp and not comp:empty() and comp.back) and comp:back() or nil
+        if not seg or seg.start == ov.start then
+            if seg and ov.prompt then
+                pcall(function() seg.prompt = ov.prompt end)
+            end
+            local items = ov.items
+            local n = #items
+            for i = 1, n do
+                local item = items[i]
+                local cand = Candidate(item.type, ov.start, ov._end, item.text, item.comment or "")
+                cand.preedit = ov.preedit or ov.input
+                cand.quality = 1000 - i
+                yield(cand)
+            end
+            return
+        end
+    end
+
+    -- 2. Normal mode: non-intrusive concise Chinese comment on regular English candidates.
+    if not s.cfg.en_comment_enabled or is_special_context(ctx) then
+        for cand in input:iter() do
+            yield(cand)
+        end
+        return
+    end
+
+    for cand in input:iter() do
+        local out_cand = cand
+        local ok, cmt = pcall(Core.annotate_english_comment, s, cand.text, cand.comment)
+        if ok and cmt and cmt ~= "" then
+            pcall(function() cand.comment = cmt end)
+            if cand.comment ~= cmt and ShadowCandidate then
+                local ok_sh, sc = pcall(ShadowCandidate, cand, cand.type, cand.text, cmt, true)
+                if ok_sh and sc then
+                    out_cand = sc
+                end
+            end
+        end
+        yield(out_cand)
+    end
+end
+
+function F.fini(env)
+    env.state = nil
+end
+
+return {
+    P = P,
+    F = F,
+    _core = Core,
+    _dicts = Dicts,
+    _defaults = DEFAULTS,
+    _helpers = {
+        trim = trim,
+        normalize_en_word = normalize_en_word,
+        normalize_en_phrase = normalize_en_phrase,
+        is_ascii_english = is_ascii_english,
+        contains_han = contains_han,
+        utf8_offsets = utf8_offsets,
+    },
+}
