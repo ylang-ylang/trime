@@ -79,6 +79,7 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
     private lateinit var lastKnownConfig: Configuration
     private var inputView: InputView? = null
     private var candidatesView: CandidatesView? = null
+    private var inputViewCreationDeferred = false
     private val navBarManager = NavigationBarManager()
     private val inputDeviceManager = InputDeviceManager { useVirtualKeyboard, useCandidatesView ->
         postRimeJob {
@@ -109,22 +110,34 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
     private val themeScope: ThemeScope?
         get() = ColorManager.currentScope()
 
+    private fun isInputAreaReady(): Boolean = ::contentView.isInitialized &&
+        contentView.findViewById<FrameLayout?>(android.R.id.inputArea) != null
+
     @Keep
     private val recreateInputViewListener =
         PreferenceDelegate.OnChangeListener<Any> { _, _ ->
-            themeScope?.let { replaceInputView(it) }
+            if (isInputAreaReady()) {
+                themeScope?.let { replaceInputView(it) }
+            }
         }
 
     @Keep
     private val recreateCandidatesViewListener =
         PreferenceDelegateProvider.OnChangeListener {
-            themeScope?.let { replaceCandidateView(it) }
+            if (isInputAreaReady()) {
+                themeScope?.let { replaceCandidateView(it) }
+            }
         }
 
     @Keep
     private val onThemeChangeListener =
         ThemeManager.OnThemeChangeListener {
-            themeScope?.let { replaceInputViews(it) }
+            if (isInputAreaReady()) {
+                themeScope?.let {
+                    inputViewCreationDeferred = false
+                    replaceInputViews(it)
+                }
+            }
         }
 
     @Keep
@@ -212,9 +225,10 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
                     ThemeManager.init(resources.configuration)
                     ThemeManager.addOnChangedListener(onThemeChangeListener)
                     ColorManager.addOnChangedListener(onColorChangeListener)
-                    if (inputView == null && window?.window != null && ::contentView.isInitialized) {
+                    if (inputView == null && inputViewCreationDeferred && isInputAreaReady()) {
                         themeScope?.let { scope ->
                             Timber.i("Creating deferred input views after Rime became ready")
+                            inputViewCreationDeferred = false
                             replaceInputViews(scope)
                             currentInputEditorInfo?.let { info ->
                                 if (isInputViewShown && inputDeviceManager.useVirtualKeyboard) {
@@ -351,6 +365,7 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
     override fun onDestroy() {
         InputFeedbackManager.destroy()
         inputView = null
+        inputViewCreationDeferred = false
         recreateInputViewPrefs.forEach {
             it.unregisterOnChangeListener(recreateInputViewListener)
         }
@@ -525,8 +540,10 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
         val scope = themeScope
         if (scope == null) {
             Timber.w("ThemeScope is not ready yet; deferring input view creation")
+            inputViewCreationDeferred = true
             return null
         }
+        inputViewCreationDeferred = false
         replaceInputViews(scope)
         // We will call `setInputView` by ourselves. This is fine.
         return null
@@ -587,8 +604,11 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
         restarting: Boolean,
     ) {
         Timber.d("onStartInputView: restarting=$restarting")
-        if (inputView == null) {
-            themeScope?.let { replaceInputViews(it) }
+        if (inputView == null && isInputAreaReady()) {
+            themeScope?.let {
+                inputViewCreationDeferred = false
+                replaceInputViews(it)
+            }
         }
         InputFeedbackManager.startInput()
         postRimeJob {
