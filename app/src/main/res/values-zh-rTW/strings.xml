@@ -271,6 +271,7 @@
     <string name="grammar_model_ready_notification">萬象語法模型已就緒並完成部署</string>
     <string name="keyboard_height_scale">鍵盤高度縮放</string>
     <string name="app_update_title">檢查應用程式更新</string>
+    <string name="app_update_short">應用更新</string>
     <string name="app_update_idle_summary">目前版本 %1$s · 點擊檢查更新</string>
     <string name="app_update_checking_summary">正在檢查更新…</string>
     <string name="app_update_up_to_date_summary">已是最新版本（%1$s）</string>

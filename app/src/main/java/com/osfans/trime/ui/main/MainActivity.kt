@@ -36,6 +36,7 @@ import com.osfans.trime.daemon.launchOnReady
 import com.osfans.trime.data.prefs.AppPrefs
 import com.osfans.trime.data.soundeffect.SoundEffectManager
 import com.osfans.trime.databinding.ActivityMainBinding
+import com.osfans.trime.ui.main.settings.AppUpdateUiHelper
 import com.osfans.trime.ui.setup.SetupActivity
 import com.osfans.trime.util.item
 import com.osfans.trime.util.parcelable
@@ -160,6 +161,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             Intent.ACTION_RUN -> {
+                if (intent.getBooleanExtra(EXTRA_TRIGGER_APP_UPDATE, false)) {
+                    intent.removeExtra(EXTRA_TRIGGER_APP_UPDATE)
+                    AppUpdateUiHelper.checkAndPromptUpdate(this)
+                }
                 val route = intent.parcelable<NavigationRoute>(EXTRA_SETTINGS_ROUTE) ?: return
                 navController.popBackStack(NavigationRoute.Main, false)
                 navController.navigate(route)
@@ -253,5 +258,6 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_SETTINGS_ROUTE = "${BuildConfig.APPLICATION_ID}.EXTRA_SETTINGS_ROUTE"
+        const val EXTRA_TRIGGER_APP_UPDATE = "${BuildConfig.APPLICATION_ID}.EXTRA_TRIGGER_APP_UPDATE"
     }
 }

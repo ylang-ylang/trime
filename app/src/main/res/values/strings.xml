@@ -271,6 +271,7 @@
     <string name="grammar_model_ready_notification">Wanxiang grammar model installed and deployed</string>
     <string name="keyboard_height_scale">Keyboard height scale</string>
     <string name="app_update_title">Check for app updates</string>
+    <string name="app_update_short">App update</string>
     <string name="app_update_idle_summary">Current version %1$s · Tap to check for updates</string>
     <string name="app_update_checking_summary">Checking for updates…</string>
     <string name="app_update_up_to_date_summary">Up to date (%1$s)</string>

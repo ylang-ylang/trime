@@ -63,6 +63,11 @@ class SwitchOptionWindow(di: DI) :
                 SwitchOptionEntry.Static.Type.UpdateConfig,
             ),
             SwitchOptionEntry.Static(
+                context.getString(R.string.app_update_short),
+                R.drawable.ic_baseline_system_update_24,
+                SwitchOptionEntry.Static.Type.AppUpdate,
+            ),
+            SwitchOptionEntry.Static(
                 context.getString(R.string.virtual_keyboard),
                 R.drawable.ic_baseline_keyboard_24,
                 SwitchOptionEntry.Static.Type.Keyboard,
@@ -119,6 +124,8 @@ class SwitchOptionWindow(di: DI) :
                                 Toast.makeText(service, R.string.done, Toast.LENGTH_SHORT).show()
                             }
                         }
+
+                        SwitchOptionEntry.Static.Type.AppUpdate -> AppUtils.launchMainToAppUpdate(context)
 
                         SwitchOptionEntry.Static.Type.Keyboard -> AppUtils.launchMainToKeyboard(context)
 
