@@ -278,23 +278,24 @@ class Rime :
     }
 
     private fun startRime(fullCheck: Boolean) {
-        DataManager.sync()
+        val sharedChanged = DataManager.sync()
         UserDataManager.ensureDefaultCustomConfig()
         val sharedDataDir = DataManager.sharedDataDir.absolutePath
         val userDataDir = UserDataManager.userDataDir.absolutePath
+        val effectiveFullCheck = fullCheck || sharedChanged
         Timber.d(
             """
             Starting rime with:
             sharedDataDir: $sharedDataDir
             userDataDir: $userDataDir
-            fullCheck: $fullCheck
+            fullCheck: $effectiveFullCheck (sharedChanged=$sharedChanged)
             """.trimIndent(),
         )
         startupRime(
             sharedDataDir,
             userDataDir,
             BuildConfig.BUILD_VERSION_NAME,
-            fullCheck,
+            effectiveFullCheck,
         )
     }
 

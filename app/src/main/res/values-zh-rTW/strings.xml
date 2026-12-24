@@ -7,8 +7,8 @@
 
 <resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
     <!-- 輸入法平臺名稱  -->
-    <string name="app_name_release">同文輸入法</string>
-    <string name="app_name_debug">同文輸入法（除錯模式）</string>
+    <string name="app_name_release">同文·萬象</string>
+    <string name="app_name_debug">同文·萬象（除錯）</string>
     <!-- Preference settings -->
     <string name="qq_group_1">同文 QQ 羣 1</string>
     <string name="qq_group_2">同文 QQ 羣 2</string>
@@ -251,4 +251,22 @@
     <string name="word_segment">分词</string>
     <string name="star_success">收藏成功</string>
     <string name="ignore_system_gesture_insets">忽略系統手勢插邊</string>
+    <string name="grammar_model_category">語法模型</string>
+    <string name="grammar_model_title">萬象語法模型（366 MB）</string>
+    <string name="grammar_model_not_installed_summary">未下載 · 點擊一鍵下載以增強整句與長詞準確度</string>
+    <string name="grammar_model_ready_summary">已就緒（%1$s MB）· 覆蓋升級 APK 不遺失</string>
+    <string name="grammar_model_downloading_summary">正在下載（%1$s）… %2$d%%（%3$s / %4$s MB）</string>
+    <string name="grammar_model_deploying_summary">SHA-256 校驗通過，正在部署…</string>
+    <string name="grammar_model_failed_summary">下載失敗：%1$s · 點擊重試</string>
+    <string name="grammar_model_download_failed_generic">網路異常</string>
+    <string name="grammar_model_mirror_cnb">CNB 鏡像</string>
+    <string name="grammar_model_mirror_github">GitHub</string>
+    <string name="grammar_model_download_confirm_message">將背景下載 wanxiang-lts-zh-hans.gram（約 366 MB，優先 CNB 鏡像，失敗自動回退 GitHub），校驗 SHA-256 後自動重新部署。是否開始？</string>
+    <string name="grammar_model_download_action">立即下載</string>
+    <string name="grammar_model_redownload_action">重新下載</string>
+    <string name="grammar_model_cancel_download_message">語法模型正在背景下載中，是否取消下載？</string>
+    <string name="grammar_model_cancel_action">取消下載</string>
+    <string name="grammar_model_manage_message">已就緒（%1$s MB）\n%2$s\n\n保存在使用者目錄中，後續覆蓋升級 APK 不會刪除。</string>
+    <string name="grammar_model_removed_toast">已刪除語法模型</string>
+    <string name="grammar_model_ready_notification">萬象語法模型已就緒並完成部署</string>
 </resources>

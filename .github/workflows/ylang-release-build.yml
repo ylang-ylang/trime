@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: 2026 ylang-ylang
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Ylang Custom Release Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/ylang-custom
+
+env:
+  CI_NAME: Ylang Custom CI
+  BUILD_ABI: arm64-v8a
+
+jobs:
+  check:
+    uses: ./.github/workflows/check-ci.yml
+
+  build-arm64-release:
+    needs: check
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: "temurin"
+          java-version: 25
+          cache: 'gradle'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools cmake;4.1.2'
+
+      - name: Calculate JNI cache hash
+        id: cache-hash
+        run: ./gradlew :app:calculateNativeCacheHash
+
+      - name: Fetch JNI cache (arm64-v8a release)
+        uses: actions/cache@v6
+        id: jni-cache
+        with:
+          path: "app/prebuilt"
+          key: ${{ runner.os }}-trime-jni-release-arm64-v8a-${{ steps.cache-hash.outputs.native-cache-hash }}
+
+      - name: Cache Wanxiang v18.4.1 base zip
+        uses: actions/cache@v6
+        with:
+          path: ".cache/wanxiang"
+          key: wanxiang-base-v18.4.1-505f97a4cf66
+
+      - name: Install Wanxiang v18.4.1 + custom overlay
+        run: ./script/install-wanxiang-assets.sh
+
+      - name: Build unsigned arm64-v8a Release APK
+        run: make release
+
+      - name: Save JNI cache
+        if: ${{ !steps.jni-cache.outputs.cache-hit }}
+        run: cp -R app/build/intermediates/merged_native_libs/release/mergeReleaseNativeLibs/out/lib app/prebuilt
+
+      - name: Inspect built APK
+        run: ls -lh app/build/outputs/apk/release/*.apk
+
+      - name: Upload unsigned Release APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: trime-ylang-arm64-v8a-release-unsigned
+          path: app/build/outputs/apk/release/*arm64-v8a*.apk
+          retention-days: 30

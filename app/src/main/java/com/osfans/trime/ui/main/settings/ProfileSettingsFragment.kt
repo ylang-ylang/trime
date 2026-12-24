@@ -8,15 +8,19 @@ package com.osfans.trime.ui.main.settings
 import android.net.Uri
 import android.os.Bundle
 import android.provider.DocumentsContract
+import android.view.View
 import androidx.appcompat.app.AlertDialog
 import androidx.fragment.app.activityViewModels
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.preference.ListPreference
 import androidx.preference.Preference
 import androidx.preference.SwitchPreferenceCompat
 import com.osfans.trime.R
 import com.osfans.trime.core.data.DataManager
 import com.osfans.trime.core.data.DataStorageMode
+import com.osfans.trime.core.data.GrammarModelManager
 import com.osfans.trime.core.data.UserDataManager
 import com.osfans.trime.data.prefs.AppPrefs
 import com.osfans.trime.data.prefs.PreferenceDelegate
@@ -68,6 +72,7 @@ class ProfileSettingsFragment : PaddingPreferenceFragment() {
 
     private lateinit var dataStorageModePreference: ListPreference
     private lateinit var dataPathPreference: Preference
+    private lateinit var grammarModelPreference: Preference
 
     private lateinit var editSyncIntervalPreference: EditTextIntPreference
 
@@ -245,6 +250,20 @@ class ProfileSettingsFragment : PaddingPreferenceFragment() {
                     },
                 )
             }
+            addCategory(R.string.grammar_model_category) {
+                isIconSpaceReserved = false
+                addPreference(
+                    Preference(ctx).apply {
+                        grammarModelPreference = this
+                        isIconSpaceReserved = false
+                        setTitle(R.string.grammar_model_title)
+                        setOnPreferenceClickListener {
+                            onGrammarModelClicked()
+                            true
+                        }
+                    },
+                )
+            }
             addCategory(R.string.synchronization) {
                 isIconSpaceReserved = false
                 addPreference(R.string.sync_user_data_immediately) {
@@ -355,6 +374,107 @@ class ProfileSettingsFragment : PaddingPreferenceFragment() {
             }
         }
         updateStorageModeUi()
+        updateGrammarModelSummary(GrammarModelManager.state.value)
+    }
+
+    override fun onViewCreated(
+        view: View,
+        savedInstanceState: Bundle?,
+    ) {
+        super.onViewCreated(view, savedInstanceState)
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                GrammarModelManager.state.collect { state ->
+                    updateGrammarModelSummary(state)
+                }
+            }
+        }
+    }
+
+    private fun updateGrammarModelSummary(state: GrammarModelManager.State) {
+        if (!::grammarModelPreference.isInitialized) return
+        grammarModelPreference.summary =
+            when (state) {
+                is GrammarModelManager.State.NotInstalled ->
+                    getString(R.string.grammar_model_not_installed_summary)
+
+                is GrammarModelManager.State.Ready ->
+                    getString(
+                        R.string.grammar_model_ready_summary,
+                        GrammarModelManager.formatMiB(state.sizeBytes),
+                    )
+
+                is GrammarModelManager.State.Downloading ->
+                    getString(
+                        R.string.grammar_model_downloading_summary,
+                        getString(state.mirrorLabelRes),
+                        state.progressPercent,
+                        GrammarModelManager.formatMiB(state.downloadedBytes),
+                        GrammarModelManager.formatMiB(state.totalBytes),
+                    )
+
+                is GrammarModelManager.State.Deploying ->
+                    getString(R.string.grammar_model_deploying_summary)
+
+                is GrammarModelManager.State.Failed ->
+                    getString(R.string.grammar_model_failed_summary, state.reason)
+            }
+    }
+
+    private fun onGrammarModelClicked() {
+        val ctx = requireContext()
+        when (val state = GrammarModelManager.state.value) {
+            is GrammarModelManager.State.Downloading -> {
+                AlertDialog
+                    .Builder(ctx)
+                    .setTitle(R.string.grammar_model_title)
+                    .setMessage(R.string.grammar_model_cancel_download_message)
+                    .setPositiveButton(R.string.grammar_model_cancel_action) { _, _ ->
+                        GrammarModelManager.cancelDownload()
+                    }.setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            }
+
+            is GrammarModelManager.State.Deploying -> {
+                ctx.toast(R.string.grammar_model_deploying_summary)
+            }
+
+            is GrammarModelManager.State.Ready -> {
+                AlertDialog
+                    .Builder(ctx)
+                    .setTitle(R.string.grammar_model_title)
+                    .setMessage(
+                        getString(
+                            R.string.grammar_model_manage_message,
+                            GrammarModelManager.formatMiB(state.sizeBytes),
+                            GrammarModelManager.modelFile.absolutePath,
+                        ),
+                    ).setPositiveButton(R.string.grammar_model_redownload_action) { _, _ ->
+                        GrammarModelManager.startDownload()
+                    }.setNeutralButton(R.string.delete) { _, _ ->
+                        lifecycleScope.launch {
+                            withLoadingDialog(ctx) {
+                                GrammarModelManager.removeModel()
+                            }
+                            ctx.toast(R.string.grammar_model_removed_toast)
+                        }
+                    }.setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            }
+
+            is GrammarModelManager.State.NotInstalled,
+            is GrammarModelManager.State.Failed,
+            -> {
+                AlertDialog
+                    .Builder(ctx)
+                    .setTitle(R.string.grammar_model_title)
+                    .setMessage(R.string.grammar_model_download_confirm_message)
+                    .setPositiveButton(R.string.grammar_model_download_action) { _, _ ->
+                        GrammarModelManager.startDownload()
+                    }.setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -368,6 +488,7 @@ class ProfileSettingsFragment : PaddingPreferenceFragment() {
     override fun onResume() {
         super.onResume()
         updateStorageModeUi()
+        GrammarModelManager.refreshState()
         val ctx = requireContext()
         if (UserDataManager.useExternalSync() && !UserDataManager.hasExternalAccess()) {
             ctx.toast(R.string.data_path_permission_revoked)

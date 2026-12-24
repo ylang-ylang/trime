@@ -67,7 +67,7 @@ object DataManager {
         return defaultPath.absolutePath
     }
 
-    fun sync() = lock.withLock {
+    fun sync(): Boolean = lock.withLock {
         val destChecksumsFile = File(dataDir, DATA_CHECKSUMS_NAME)
         val oldChecksums =
             destChecksumsFile
@@ -75,8 +75,13 @@ object DataManager {
                 .getOrElse { DataChecksums("", emptyMap()) }
 
         val newChecksums = appContext.assets.dataChecksums()
+        val diffs = DataDiff.diff(oldChecksums, newChecksums)
+        if (diffs.isEmpty()) {
+            Timber.d("DataManager already up to date")
+            return false
+        }
 
-        DataDiff.diff(oldChecksums, newChecksums).sortedByDescending { it.ordinal }.forEach {
+        diffs.sortedByDescending { it.ordinal }.forEach {
             Timber.d("Diff: $it")
             when (it) {
                 is DataDiff.CreateFile,
@@ -93,7 +98,8 @@ object DataManager {
             it.write(serializeDataChecksums(newChecksums))
         }
 
-        Timber.d("Synced!")
+        Timber.d("Synced ${diffs.size} asset change(s)!")
+        true
     }
 
     private fun AssetManager.copyFile(filename: String) {

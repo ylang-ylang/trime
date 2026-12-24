@@ -7,8 +7,8 @@
 
 <resources xmlns:xliff="urn:oasis:names:en:xliff:document:1.2">
     <!-- Input Method Platform Tittle  -->
-    <string name="app_name_release">Trime</string>
-    <string name="app_name_debug">Trime (Debug)</string>
+    <string name="app_name_release">Trime Wanxiang</string>
+    <string name="app_name_debug">Trime Wanxiang (Debug)</string>
     <!-- Preference settings -->
     <string name="qq_group_1">Trime QQ group 1</string>
     <string name="qq_group_2">Trime QQ group 2</string>
@@ -251,4 +251,22 @@
     <string name="word_segment">Word segment</string>
     <string name="star_success">Star success</string>
     <string name="ignore_system_gesture_insets">Ignore system gesture insets</string>
+    <string name="grammar_model_category">Language Model</string>
+    <string name="grammar_model_title">Wanxiang Grammar Model (366 MB)</string>
+    <string name="grammar_model_not_installed_summary">Not downloaded · Tap to download for better sentence &amp; long-phrase accuracy</string>
+    <string name="grammar_model_ready_summary">Ready (%1$s MB) · Preserved across APK upgrades</string>
+    <string name="grammar_model_downloading_summary">Downloading (%1$s)… %2$d%% (%3$s / %4$s MB)</string>
+    <string name="grammar_model_deploying_summary">SHA-256 verified, deploying Rime…</string>
+    <string name="grammar_model_failed_summary">Download failed: %1$s · Tap to retry</string>
+    <string name="grammar_model_download_failed_generic">Network error</string>
+    <string name="grammar_model_mirror_cnb">CNB Mirror</string>
+    <string name="grammar_model_mirror_github">GitHub</string>
+    <string name="grammar_model_download_confirm_message">Download wanxiang-lts-zh-hans.gram (~366 MB, CNB mirror first with GitHub fallback), verify SHA-256, and automatically deploy Rime?</string>
+    <string name="grammar_model_download_action">Download</string>
+    <string name="grammar_model_redownload_action">Re-download</string>
+    <string name="grammar_model_cancel_download_message">Grammar model download is in progress. Cancel it?</string>
+    <string name="grammar_model_cancel_action">Cancel Download</string>
+    <string name="grammar_model_manage_message">Installed (%1$s MB)\n%2$s\n\nThis file stays in user data and is preserved across APK upgrades.</string>
+    <string name="grammar_model_removed_toast">Grammar model removed</string>
+    <string name="grammar_model_ready_notification">Wanxiang grammar model installed and deployed</string>
 </resources>

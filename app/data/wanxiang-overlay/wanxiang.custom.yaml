@@ -1,0 +1,28 @@
+patch:
+  speller/algebra:
+    __patch:
+      # 前后鼻音模糊（en↔eng、in↔ing）：在拼音阶段（小鹤双拼映射之前）用 fuzz 派生，
+      # 既避免小鹤 k 键（ing/uai 共键）误伤 uai，又保留 librime 模糊降权使精确音节优先。
+      - __append:
+          - fuzz/(ē|é|ě|è|e)ng(.*)$/$1n$2/
+          - fuzz/(ē|é|ě|è|e)n([^g].*)?$/$1ng$2/
+          - fuzz/(ī|í|ǐ|ì|i)ng(.*)$/$1n$2/
+          - fuzz/(ī|í|ǐ|ì|i)n([^g].*)?$/$1ng$2/
+      - wanxiang_algebra:/base/小鹤双拼
+      - wanxiang_algebra:/26jian
+  menu/page_size: 7
+  grammar/language: wanxiang-lts-zh-hans
+
+  # 第 2 层：纯本地、纯通用、零硬编码有状态会话上下文候选重排
+  engine/processors/@before 0: lua_processor@*session_context_reranker*P
+  engine/filters/@before 13: lua_filter@*session_context_reranker*F
+  session_context:
+    enabled: true
+    history_size: 40
+    morpheme_window: 10
+    half_life_sec: 300
+    max_age_sec: 900
+    undo_window_sec: 3
+    transition_gap_sec: 30
+    window_size: 8
+    debug_comment: false

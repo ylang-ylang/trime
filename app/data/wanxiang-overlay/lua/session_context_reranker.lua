@@ -1,0 +1,995 @@
+-- session_context_reranker.lua
+-- Pure local, pure general, zero-hardcoded-wordlist stateful session context reranker
+-- for Rime (Linux fcitx5-rime + Android Trime, LuaJIT 2.1 & Lua 5.3/5.4/5.5 compatible).
+--
+-- Mounting in wanxiang.custom.yaml:
+--   engine/processors/@before 0: lua_processor@*session_context_reranker*P
+--   engine/filters/@before 13: lua_filter@*session_context_reranker*F
+
+local byte = string.byte
+local sub = string.sub
+local exp = math.exp
+local floor = math.floor
+local max = math.max
+local min = math.min
+local log_fn = math.log
+
+local LN2 = log_fn(2)
+local BACKSPACE_KEYCODE = 0xff08
+local K_NOOP = 2
+
+local SESSION_PROPERTY = "session_context_reranker.session_id"
+local sessions = setmetatable({}, { __mode = "v" })
+local session_serial = 0
+
+local BLOCKED_TYPES = {
+    custom_phrase = true,
+    abbrev = true,
+    punct = true,
+    table = true,
+    user_table = true,
+    completion = true,
+    predict = true,
+    raw = true,
+    reverse_lookup = true,
+    super_symbol = true,
+}
+
+local ELIGIBLE_TYPES = {
+    phrase = true,
+    user_phrase = true,
+    sentence = true,
+    simplified = true,
+}
+
+local SPECIAL_TAGS = {
+    "number",
+    "unicode",
+    "punct",
+    "calculator",
+    "shijian",
+    "super_symbol",
+    "super_sym",
+    "super_emoji",
+    "super_sym_pre",
+    "super_emoji_pre",
+    "wanxiang_reverse",
+    "wanxiang_predict",
+    "prediction",
+    "email",
+    "url",
+}
+
+local DEFAULTS = {
+    enabled = true,
+    history_size = 40,
+    morpheme_window = 10,
+    half_life_sec = 300.0,
+    max_age_sec = 900.0,
+    undo_window_sec = 3.0,
+    undo_burst_sec = 1.5,
+    transition_gap_sec = 30.0,
+    window_size = 8,
+    min_term_len = 2,
+    max_term_len = 6,
+    exact_weight = 2.0,
+    morph_weight = 0.90,
+    max_morph_score = 0.90,
+    bigram_weight = 0.25,
+    single_char_factor = 0.50,
+    trans_weight = 0.95,
+    rank_penalty = 0.04,
+    rank1_threshold = 1.05,
+    rank2_threshold = 0.45,
+    top1_margin = 0.35,
+    active_top1_floor = 0.45,
+    active_top1_margin = 0.45,
+    rank2_margin = 0.20,
+    debug_comment = false,
+}
+
+------------------------------------------------------------
+-- UTF-8 & CJK helpers (pure Lua, LuaJIT + Lua 5.4/5.5 safe)
+------------------------------------------------------------
+local function is_han_codepoint(cp)
+    return (cp >= 0x4E00 and cp <= 0x9FFF)
+        or (cp >= 0x3400 and cp <= 0x4DBF)
+        or (cp >= 0x20000 and cp <= 0x2A6DF)
+        or (cp >= 0x2A700 and cp <= 0x2EE5F)
+        or (cp >= 0x30000 and cp <= 0x323AF)
+        or (cp >= 0xF900 and cp <= 0xFAFF)
+        or (cp >= 0x2F800 and cp <= 0x2FA1F)
+end
+
+-- Decodes pure Han string into array of single-char UTF-8 substrings.
+-- Returns nil if empty, malformed UTF-8, or contains any non-Han codepoint.
+local function split_pure_han(text, max_len)
+    if type(text) ~= "string" or text == "" then
+        return nil, 0
+    end
+    local nbytes = #text
+    -- Fast reject: ASCII bytes cannot be Han, and every Han char is 3 or 4 UTF-8 bytes.
+    if nbytes < 3 then
+        return nil, 0
+    end
+    local chars = {}
+    local count = 0
+    local i = 1
+    while i <= nbytes do
+        local b1 = byte(text, i)
+        if b1 < 0xE0 then
+            return nil, 0
+        elseif b1 <= 0xEF then
+            if i + 2 > nbytes then return nil, 0 end
+            local b2 = byte(text, i + 1)
+            local b3 = byte(text, i + 2)
+            if b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF then
+                return nil, 0
+            end
+            local cp = (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80)
+            if not is_han_codepoint(cp) then
+                return nil, 0
+            end
+            count = count + 1
+            if max_len and count > max_len then
+                return nil, count
+            end
+            chars[count] = sub(text, i, i + 2)
+            i = i + 3
+        elseif b1 <= 0xF4 then
+            if i + 3 > nbytes then return nil, 0 end
+            local b2 = byte(text, i + 1)
+            local b3 = byte(text, i + 2)
+            local b4 = byte(text, i + 3)
+            if b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF or b4 < 0x80 or b4 > 0xBF then
+                return nil, 0
+            end
+            local cp = (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80)
+            if not is_han_codepoint(cp) then
+                return nil, 0
+            end
+            count = count + 1
+            if max_len and count > max_len then
+                return nil, count
+            end
+            chars[count] = sub(text, i, i + 3)
+            i = i + 4
+        else
+            return nil, 0
+        end
+    end
+    return chars, count
+end
+
+local function utf8_char_count(text)
+    if type(text) ~= "string" or text == "" then return 0 end
+    local count = 0
+    local i = 1
+    local n = #text
+    while i <= n do
+        local b = byte(text, i)
+        if b < 0x80 then
+            i = i + 1
+        elseif b < 0xE0 then
+            i = i + 2
+        elseif b < 0xF0 then
+            i = i + 3
+        else
+            i = i + 4
+        end
+        count = count + 1
+    end
+    return count
+end
+
+------------------------------------------------------------
+-- Config & Clock helpers
+------------------------------------------------------------
+local function default_clock_sec()
+    if rime_api and rime_api.get_time_ms then
+        return rime_api.get_time_ms() / 1000.0
+    end
+    return os.time() * 1.0
+end
+
+local function read_bool(config, path, fallback)
+    if not config or not config.get_bool then return fallback end
+    local v = config:get_bool(path)
+    if v == nil then return fallback end
+    return v
+end
+
+local function read_number(config, path, fallback, lo, hi)
+    if not config then return fallback end
+    local v = nil
+    if config.get_double then
+        v = config:get_double(path)
+    end
+    if v == nil and config.get_int then
+        v = config:get_int(path)
+    end
+    if v == nil then return fallback end
+    if lo and v < lo then v = lo end
+    if hi and v > hi then v = hi end
+    return v
+end
+
+local function read_int(config, path, fallback, lo, hi)
+    local v = read_number(config, path, fallback, lo, hi)
+    return floor(v + 0.5)
+end
+
+local function load_config(config)
+    local cfg = {}
+    for k, v in pairs(DEFAULTS) do
+        cfg[k] = v
+    end
+    if not config then return cfg end
+
+    cfg.enabled = read_bool(config, "session_context/enabled", DEFAULTS.enabled)
+    cfg.history_size = read_int(config, "session_context/history_size", DEFAULTS.history_size, 5, 200)
+    cfg.morpheme_window = read_int(config, "session_context/morpheme_window", DEFAULTS.morpheme_window, 1, cfg.history_size)
+    cfg.half_life_sec = read_number(config, "session_context/half_life_sec", DEFAULTS.half_life_sec, 10.0, 86400.0)
+    cfg.max_age_sec = read_number(config, "session_context/max_age_sec", DEFAULTS.max_age_sec, cfg.half_life_sec, 86400.0)
+    cfg.undo_window_sec = read_number(config, "session_context/undo_window_sec", DEFAULTS.undo_window_sec, 0.0, 30.0)
+    cfg.transition_gap_sec = read_number(config, "session_context/transition_gap_sec", DEFAULTS.transition_gap_sec, 1.0, 300.0)
+    cfg.window_size = read_int(config, "session_context/window_size", DEFAULTS.window_size, 2, 20)
+    cfg.min_term_len = read_int(config, "session_context/min_term_len", DEFAULTS.min_term_len, 2, 4)
+    cfg.max_term_len = read_int(config, "session_context/max_term_len", DEFAULTS.max_term_len, cfg.min_term_len, 8)
+    cfg.rank1_threshold = read_number(config, "session_context/rank1_threshold", DEFAULTS.rank1_threshold, 0.2, 5.0)
+    cfg.rank2_threshold = read_number(config, "session_context/rank2_threshold", DEFAULTS.rank2_threshold, 0.1, cfg.rank1_threshold)
+    cfg.debug_comment = read_bool(config, "session_context/debug_comment", DEFAULTS.debug_comment)
+    return cfg
+end
+
+------------------------------------------------------------
+-- Core Stateful Session Context Engine
+------------------------------------------------------------
+local Core = {}
+
+function Core.new_state(cfg, clock_fn)
+    local resolved = {}
+    for k, v in pairs(DEFAULTS) do
+        resolved[k] = v
+    end
+    if cfg then
+        for k, v in pairs(cfg) do
+            resolved[k] = v
+        end
+    end
+    return {
+        cfg = resolved,
+        clock = clock_fn or default_clock_sec,
+        -- Ring buffer: slots 1..history_size, head = most recently written slot (0 when empty)
+        ring = {},
+        head = 0,
+        size = 0,
+        active_count = 0,
+        commit_seq = 0,
+        last_word = nil,
+        last_word_time = nil,
+        undo = nil,
+    }
+end
+
+local function decay_weight(dt, half_life, max_age)
+    if dt < 0 then dt = 0 end
+    if dt > max_age then return 0.0 end
+    return exp(-LN2 * dt / half_life)
+end
+
+-- Iterates ring buffer entries from newest to oldest.
+local function iter_ring_newest(s, fn)
+    local size = s.size
+    if size == 0 then return end
+    local cap = s.cfg.history_size
+    local idx = s.head
+    for _ = 1, size do
+        local entry = s.ring[idx]
+        if entry then
+            if fn(entry, idx) == false then
+                return
+            end
+        end
+        idx = idx - 1
+        if idx < 1 then idx = cap end
+    end
+end
+
+local function push_entry(s, entry)
+    local cap = s.cfg.history_size
+    local next_idx = s.head + 1
+    if next_idx > cap then next_idx = 1 end
+    local evicted = s.ring[next_idx]
+    if evicted and evicted.active then
+        s.active_count = max(0, s.active_count - 1)
+    end
+    s.ring[next_idx] = entry
+    s.head = next_idx
+    if s.size < cap then
+        s.size = s.size + 1
+    end
+    if entry.active then
+        s.active_count = s.active_count + 1
+    end
+    return next_idx
+end
+
+local function refresh_last_word(s, now)
+    local found_word, found_time = nil, nil
+    iter_ring_newest(s, function(entry)
+        if entry.active then
+            if now - entry.time <= s.cfg.transition_gap_sec then
+                found_word = entry.text
+                found_time = entry.time
+            end
+            return false
+        end
+    end)
+    s.last_word = found_word
+    s.last_word_time = found_time
+end
+
+-- Records one commit event consisting of an ordered list of committed segments/words.
+function Core.record_commit(s, words, now_override)
+    if not s or not s.cfg.enabled then return 0 end
+    if type(words) == "string" then
+        words = { words }
+    end
+    if not words or #words == 0 then return 0 end
+
+    local now = now_override or s.clock()
+    local cfg = s.cfg
+    s.commit_seq = s.commit_seq + 1
+    local seq = s.commit_seq
+
+    local undo_items = {}
+    local added = 0
+
+    for i = 1, #words do
+        local w = words[i]
+        if type(w) == "string" and w ~= "" then
+            local chars, len = split_pure_han(w, cfg.max_term_len)
+            if chars and len >= cfg.min_term_len and len <= cfg.max_term_len then
+                local prev = nil
+                if s.last_word and s.last_word_time and (now - s.last_word_time) <= cfg.transition_gap_sec then
+                    prev = s.last_word
+                end
+                local uniq_chars = {}
+                for j = 1, len do
+                    uniq_chars[chars[j]] = true
+                end
+                local bigrams = nil
+                if len >= 2 then
+                    bigrams = {}
+                    for j = 1, len - 1 do
+                        bigrams[chars[j] .. chars[j + 1]] = true
+                    end
+                end
+                local entry = {
+                    text = w,
+                    chars = chars,
+                    uniq_chars = uniq_chars,
+                    bigrams = bigrams,
+                    len = len,
+                    time = now,
+                    commit_seq = seq,
+                    prev_word = prev,
+                    active = true,
+                }
+                push_entry(s, entry)
+                undo_items[#undo_items + 1] = {
+                    entry = entry,
+                    char_len = len,
+                }
+                s.last_word = w
+                s.last_word_time = now
+                added = added + 1
+            else
+                -- Non-Han, punctuation, English, single-char, or over-length segment:
+                -- break immediate transition continuity cleanly; still track char length for backspace undo alignment.
+                s.last_word = nil
+                s.last_word_time = nil
+                local clen = utf8_char_count(w)
+                if clen > 0 then
+                    undo_items[#undo_items + 1] = {
+                        entry = nil,
+                        char_len = clen,
+                    }
+                end
+            end
+        end
+    end
+
+    if added > 0 then
+        s.undo = {
+            commit_seq = seq,
+            commit_time = now,
+            last_bs_time = nil,
+            bs_count = 0,
+            items = undo_items,
+        }
+    else
+        s.undo = nil
+    end
+
+    return added
+end
+
+-- Called when empty-preedit BackSpace is pressed.
+-- Invalidates only the entry currently being erased from the latest commit,
+-- so deleting a 2-char wrong word (2 BackSpaces) removes that wrong word once
+-- without touching earlier valid history entries.
+function Core.on_empty_backspace(s, now_override)
+    if not s or not s.cfg.enabled then return false end
+    local undo = s.undo
+    if not undo then return false end
+
+    local now = now_override or s.clock()
+    if undo.bs_count == 0 then
+        if now - undo.commit_time > s.cfg.undo_window_sec then
+            s.undo = nil
+            return false
+        end
+    else
+        if not undo.last_bs_time or (now - undo.last_bs_time) > s.cfg.undo_burst_sec then
+            s.undo = nil
+            return false
+        end
+    end
+
+    undo.bs_count = undo.bs_count + 1
+    undo.last_bs_time = now
+
+    local target_offset = undo.bs_count
+    local cum = 0
+    local invalidated_any = false
+
+    -- Walk commit items from right (tail) to left (head).
+    for i = #undo.items, 1, -1 do
+        local item = undo.items[i]
+        local item_start = cum + 1
+        cum = cum + item.char_len
+        if target_offset >= item_start and item.entry and item.entry.active then
+            item.entry.active = false
+            s.active_count = max(0, s.active_count - 1)
+            invalidated_any = true
+        end
+    end
+
+    if invalidated_any then
+        refresh_last_word(s, now)
+    end
+
+    -- Once all characters of the latest commit have been backspaced past, close undo window
+    -- so further BackSpaces cannot spill into older valid commits.
+    if target_offset >= cum then
+        s.undo = nil
+    end
+
+    return invalidated_any
+end
+
+function Core.clear_undo(s)
+    if s then s.undo = nil end
+end
+
+-- Builds decayed session context snapshot at time `now`.
+-- Returns nil if no active non-expired entries exist.
+function Core.build_snapshot(s, now_override)
+    if not s or s.active_count <= 0 then return nil end
+    local now = now_override or s.clock()
+    local cfg = s.cfg
+    local half_life = cfg.half_life_sec
+    local max_age = cfg.max_age_sec
+    local morph_limit = cfg.morpheme_window
+
+    local exact_w = {}
+    local trans_w = {}
+    local char_w = {}
+    local bigram_w = {}
+    local morph_entries = {}
+    local active_seen = 0
+    local morph_seen = 0
+
+    local active_prev = nil
+    if s.last_word and s.last_word_time and (now - s.last_word_time) <= cfg.transition_gap_sec then
+        active_prev = s.last_word
+    end
+
+    iter_ring_newest(s, function(entry)
+        if not entry.active then return end
+        local dt = now - entry.time
+        if dt > max_age then
+            -- Ring is strictly newest-to-oldest; older entries are also expired.
+            return false
+        end
+        local w = decay_weight(dt, half_life, max_age)
+        if w <= 0 then return end
+
+        active_seen = active_seen + 1
+        local t = entry.text
+        exact_w[t] = (exact_w[t] or 0.0) + w
+
+        if active_prev and entry.prev_word == active_prev then
+            trans_w[t] = (trans_w[t] or 0.0) + w
+        end
+
+        if morph_seen < morph_limit then
+            morph_seen = morph_seen + 1
+            morph_entries[morph_seen] = { entry = entry, weight = w }
+            for ch in pairs(entry.uniq_chars) do
+                char_w[ch] = (char_w[ch] or 0.0) + w
+            end
+            if entry.bigrams then
+                for bg in pairs(entry.bigrams) do
+                    bigram_w[bg] = (bigram_w[bg] or 0.0) + w
+                end
+            end
+        end
+    end)
+
+    if active_seen == 0 then
+        return nil
+    end
+
+    return {
+        exact_w = exact_w,
+        trans_w = trans_w,
+        char_w = char_w,
+        bigram_w = bigram_w,
+        morph_entries = morph_entries,
+        active_seen = active_seen,
+    }
+end
+
+-- Scores a pure-Han candidate (len 2..6) against the decayed snapshot.
+-- Returns total, s_exact, s_morph, s_trans.
+function Core.score_candidate(s, snap, text, chars, len)
+    if not snap then return 0.0, 0.0, 0.0, 0.0 end
+    local cfg = s.cfg
+
+    -- 1) Exact Term Recency
+    local s_exact = 0.0
+    local r_exact = snap.exact_w[text]
+    if r_exact and r_exact > 0 then
+        s_exact = cfg.exact_weight * (1.0 - exp(-1.15 * r_exact))
+    end
+
+    -- 2) Shared Morpheme / Character & Bigram Overlap
+    -- Exclude contributions coming solely from exact-same-word entries so Signal 1 and Signal 2 stay orthogonal.
+    local exact_morph_subtract = 0.0
+    if r_exact and r_exact > 0 then
+        for i = 1, #snap.morph_entries do
+            local me = snap.morph_entries[i]
+            if me.entry.text == text then
+                exact_morph_subtract = exact_morph_subtract + me.weight
+            end
+        end
+    end
+
+    local uniq_seen = {}
+    local uniq_count = 0
+    local matched_chars = 0
+    local char_sum = 0.0
+    for i = 1, len do
+        local ch = chars[i]
+        if not uniq_seen[ch] then
+            uniq_seen[ch] = true
+            uniq_count = uniq_count + 1
+            local cw = (snap.char_w[ch] or 0.0) - exact_morph_subtract
+            if cw > 1e-6 then
+                matched_chars = matched_chars + 1
+                char_sum = char_sum + (1.0 - exp(-1.2 * cw))
+            end
+        end
+    end
+
+    local bigram_bonus = 0.0
+    local matched_bigrams = 0
+    if len >= 2 then
+        local bg_seen = {}
+        for i = 1, len - 1 do
+            local bg = chars[i] .. chars[i + 1]
+            if not bg_seen[bg] then
+                bg_seen[bg] = true
+                local bw = (snap.bigram_w[bg] or 0.0) - exact_morph_subtract
+                if bw > 1e-6 then
+                    matched_bigrams = matched_bigrams + 1
+                    bigram_bonus = bigram_bonus + cfg.bigram_weight * (1.0 - exp(-1.2 * bw))
+                end
+            end
+        end
+    end
+
+    local s_morph = 0.0
+    if matched_chars > 0 and uniq_count > 0 then
+        local coverage = char_sum / uniq_count
+        if matched_chars == 1 and matched_bigrams == 0 then
+            coverage = coverage * cfg.single_char_factor
+        end
+        s_morph = cfg.morph_weight * coverage + bigram_bonus
+        if s_morph > cfg.max_morph_score then
+            s_morph = cfg.max_morph_score
+        end
+    end
+
+    -- 3) Immediate Context Transition
+    local s_trans = 0.0
+    local r_trans = snap.trans_w[text]
+    if r_trans and r_trans > 0 then
+        s_trans = cfg.trans_weight * (1.0 - exp(-1.2 * r_trans))
+    end
+
+    return s_exact + s_morph + s_trans, s_exact, s_morph, s_trans
+end
+
+local function candidate_type_eligible(cand)
+    if not cand then return false end
+    local ctype = cand.type or ""
+    if BLOCKED_TYPES[ctype] then return false end
+    if ELIGIBLE_TYPES[ctype] then return true end
+    if cand.get_genuine then
+        local g = cand:get_genuine()
+        if g then
+            local gtype = g.type or ""
+            if BLOCKED_TYPES[gtype] then return false end
+            if ELIGIBLE_TYPES[gtype] then return true end
+        end
+    end
+    return false
+end
+
+local function is_protected_pin(cand)
+    if not cand then return false end
+    local t = cand.type or ""
+    return t == "custom_phrase" or t == "abbrev"
+end
+
+-- Reranks `window` (array of up to window_size candidates) in place.
+-- Returns action ("rank1" | "rank2" | nil), promoted_cand, score_info.
+function Core.rerank_window(s, window, now_override)
+    local n = #window
+    if n < 2 then return nil, nil, nil end
+
+    local cfg = s.cfg
+    local top1 = window[1]
+    if not top1 then return nil, nil, nil end
+
+    local top1_start = top1.start
+    local top1_end = top1._end
+    local top1_chars, top1_len = split_pure_han(top1.text, cfg.max_term_len)
+    local top1_eligible = candidate_type_eligible(top1)
+        and top1_chars ~= nil
+        and top1_len >= cfg.min_term_len
+        and top1_len <= cfg.max_term_len
+
+    -- If Rank-1 is a single Chinese character, English, symbol, or over-length sentence
+    -- (and not a custom_phrase), do not disturb normal non-word / single-char / long-sentence decoding.
+    local top1_locked = is_protected_pin(top1)
+    if not top1_eligible and not top1_locked then
+        return nil, nil, nil
+    end
+
+    local snap = Core.build_snapshot(s, now_override)
+    if not snap then return nil, nil, nil end
+
+    local top1_score = 0.0
+    if top1_eligible then
+        top1_score = Core.score_candidate(s, snap, top1.text, top1_chars, top1_len)
+    end
+
+    local best_idx = nil
+    local best_eff = -1.0
+    local best_raw = 0.0
+    local best_e, best_m, best_t = 0.0, 0.0, 0.0
+    local rank2_score = 0.0
+
+    for i = 2, n do
+        local cand = window[i]
+        if cand and cand.start == top1_start and cand._end == top1_end and candidate_type_eligible(cand) then
+            local chars, len = split_pure_han(cand.text, cfg.max_term_len)
+            if chars and len >= cfg.min_term_len and len <= cfg.max_term_len then
+                local raw, se, sm, st = Core.score_candidate(s, snap, cand.text, chars, len)
+                if i == 2 then
+                    rank2_score = raw
+                end
+                local eff = raw - (i - 1) * cfg.rank_penalty
+                if eff > best_eff then
+                    best_eff = eff
+                    best_idx = i
+                    best_raw = raw
+                    best_e, best_m, best_t = se, sm, st
+                end
+            end
+        end
+    end
+
+    if not best_idx or best_eff < cfg.rank2_threshold then
+        return nil, nil, nil
+    end
+
+    local info = {
+        from = best_idx,
+        eff = best_eff,
+        raw = best_raw,
+        exact = best_e,
+        morph = best_m,
+        trans = best_t,
+        top1_score = top1_score,
+    }
+
+    -- Promotion decision:
+    -- 1) Strong signal -> Rank-1 (guarded when Top-1 is locked or already session-active)
+    if not top1_locked and best_eff >= cfg.rank1_threshold then
+        local req_margin = (top1_score >= cfg.active_top1_floor) and cfg.active_top1_margin or cfg.top1_margin
+        if (best_eff - top1_score) >= req_margin then
+            local promoted = window[best_idx]
+            for j = best_idx, 2, -1 do
+                window[j] = window[j - 1]
+            end
+            window[1] = promoted
+            info.to = 1
+            return "rank1", promoted, info
+        end
+    end
+
+    -- 2) Moderate signal (or blocked from stealing Rank-1) -> Rank-2
+    if best_idx > 2 and not is_protected_pin(window[2]) and (best_eff - rank2_score) >= cfg.rank2_margin then
+        local promoted = window[best_idx]
+        for j = best_idx, 3, -1 do
+            window[j] = window[j - 1]
+        end
+        window[2] = promoted
+        info.to = 2
+        return "rank2", promoted, info
+    end
+
+    return nil, nil, nil
+end
+
+------------------------------------------------------------
+-- Rime Context Helpers
+------------------------------------------------------------
+local function is_special_context(ctx)
+    if not ctx then return true end
+    if ctx.get_option and ctx:get_option("ascii_mode") then
+        return true
+    end
+    local code = ctx.input or ""
+    if code == "" then return true end
+    -- Skip Wanxiang command/reverse prefixes: / (symbols/shijian/commands), ` (reverse lookup)
+    local b1 = byte(code, 1)
+    if b1 == 47 or b1 == 96 then
+        return true
+    end
+    local comp = ctx.composition
+    if not comp or (comp.empty and comp:empty()) then
+        return false
+    end
+    local seg = comp.back and comp:back() or nil
+    if not seg or not seg.has_tag then return false end
+    for i = 1, #SPECIAL_TAGS do
+        if seg:has_tag(SPECIAL_TAGS[i]) then
+            return true
+        end
+    end
+    return false
+end
+
+local function has_predict_panel(ctx)
+    if not ctx or not ctx.composition then return false end
+    local comp = ctx.composition
+    if comp.empty and comp:empty() then return false end
+    local seg = comp.back and comp:back() or nil
+    if not seg or not seg.has_tag then return false end
+    return seg:has_tag("wanxiang_predict") or seg:has_tag("prediction")
+end
+
+-- Extract committed words using Rime's segmentation/sentence entries when available,
+-- falling back cleanly to ctx:get_commit_text().
+local function extract_committed_words(ctx)
+    if not ctx then return nil end
+    local text = ctx.get_commit_text and ctx:get_commit_text() or ""
+    if text == "" then return nil end
+
+    local comp = ctx.composition
+    if comp and comp.toSegmentation then
+        local segm = comp:toSegmentation()
+        if segm and segm.size and segm.size > 0 then
+            local parts = {}
+            local valid = true
+            for i = 0, segm.size - 1 do
+                local seg = segm:get_at(i)
+                local cand = seg and seg.get_selected_candidate and seg:get_selected_candidate() or nil
+                if cand then
+                    local genuine = cand.get_genuine and cand:get_genuine() or cand
+                    local sentence = genuine and genuine.to_sentence and genuine:to_sentence() or nil
+                    if sentence and sentence.entrys_size and sentence.entrys_size > 1
+                        and sentence.text == cand.text and sentence.entrys
+                    then
+                        for _, entry in ipairs(sentence.entrys) do
+                            local part = entry and entry.text or ""
+                            if part == "" then
+                                valid = false
+                                break
+                            end
+                            parts[#parts + 1] = part
+                        end
+                    elseif cand.text and cand.text ~= "" then
+                        parts[#parts + 1] = cand.text
+                    else
+                        valid = false
+                    end
+                else
+                    valid = false
+                end
+                if not valid then break end
+            end
+            if valid and #parts > 0 and table.concat(parts) == text then
+                return parts
+            end
+        end
+    end
+
+    return { text }
+end
+
+local function attach_or_create_state(env)
+    local ctx = env.engine.context
+    local config = env.engine.schema and env.engine.schema.config or nil
+    local id = ctx:get_property(SESSION_PROPERTY)
+    local s = (id and id ~= "") and sessions[id] or nil
+    if not s then
+        if not id or id == "" then
+            session_serial = session_serial + 1
+            id = tostring(session_serial)
+            ctx:set_property(SESSION_PROPERTY, id)
+        end
+        s = Core.new_state(load_config(config))
+        s.id = id
+        sessions[id] = s
+    else
+        -- Refresh config if schema reloaded
+        s.cfg = load_config(config)
+    end
+    env.state = s
+    return s
+end
+
+------------------------------------------------------------
+-- Rime Processor (P): commit observer + empty-preedit BackSpace undo
+------------------------------------------------------------
+local P = {}
+
+function P.init(env)
+    local s = attach_or_create_state(env)
+    local ctx = env.engine.context
+    env._bs_keycode = (KeyEvent and KeyEvent("BackSpace").keycode) or BACKSPACE_KEYCODE
+    env._commit_conn = ctx.commit_notifier:connect(function(c)
+        if not s.cfg.enabled then return end
+        local words = extract_committed_words(c)
+        if words then
+            Core.record_commit(s, words)
+        end
+    end)
+end
+
+function P.func(key, env)
+    local s = env.state
+    if not s or not s.cfg.enabled then
+        return K_NOOP
+    end
+    if key:release() then
+        return K_NOOP
+    end
+    local ctx = env.engine.context
+    local code = key.keycode
+    local plain
+    if key.ctrl and key.alt and key.super and key.shift then
+        plain = not key:ctrl() and not key:alt() and not key:super() and not key:shift()
+    else
+        local mods = key.modifier or 0
+        -- Ignore Caps Lock (0x2) and Num Lock (0x10)
+        plain = (mods == 0 or mods == 2 or mods == 16 or mods == 18)
+    end
+
+    if plain and code == (env._bs_keycode or BACKSPACE_KEYCODE) then
+        local composing = ctx:is_composing()
+        local input = ctx.input or ""
+        if not composing and input == "" and not has_predict_panel(ctx) then
+            Core.on_empty_backspace(s)
+        end
+    elseif s.undo then
+        -- Any non-modifier key (other than BackSpace) breaks the undo window.
+        local is_modifier_only = (code >= 0xffe1 and code <= 0xffee)
+        if not is_modifier_only then
+            Core.clear_undo(s)
+        end
+    end
+
+    return K_NOOP
+end
+
+function P.fini(env)
+    if env._commit_conn then
+        env._commit_conn:disconnect()
+        env._commit_conn = nil
+    end
+    local s = env.state
+    if s and sessions[s.id] == s then
+        sessions[s.id] = nil
+    end
+    env.state = nil
+end
+
+------------------------------------------------------------
+-- Rime Filter (F): bounded top-K conservative context reranker
+------------------------------------------------------------
+local F = {}
+
+function F.init(env)
+    attach_or_create_state(env)
+end
+
+function F.func(input, env)
+    local s = env.state
+    if not s or not s.cfg.enabled or s.active_count <= 0 then
+        for cand in input:iter() do
+            yield(cand)
+        end
+        return
+    end
+
+    local ctx = env.engine.context
+    if is_special_context(ctx) then
+        for cand in input:iter() do
+            yield(cand)
+        end
+        return
+    end
+
+    local limit = s.cfg.window_size
+    local window = {}
+    local iter, source, control = input:iter()
+    for i = 1, limit do
+        control = iter(source, control)
+        if not control then break end
+        window[i] = control
+    end
+
+    local n = #window
+    if n >= 2 then
+        local action, promoted, info = Core.rerank_window(s, window)
+        if action and promoted and s.cfg.debug_comment then
+            local tag = string.format(
+                "[ctx%d:%.2f e=%.2f m=%.2f t=%.2f]",
+                info.to, info.eff, info.exact, info.morph, info.trans
+            )
+            local existing = promoted.comment or ""
+            promoted.comment = (existing ~= "") and (existing .. " " .. tag) or tag
+        end
+    end
+
+    for i = 1, n do
+        yield(window[i])
+    end
+
+    if n == limit then
+        for cand in iter, source, control do
+            yield(cand)
+        end
+    end
+end
+
+function F.fini(env)
+    env.state = nil
+end
+
+return {
+    P = P,
+    F = F,
+    _core = Core,
+    _defaults = DEFAULTS,
+    _split_pure_han = split_pure_han,
+}

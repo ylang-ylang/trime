@@ -9,6 +9,7 @@ import org.gradle.api.Project
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.tasks.Delete
 import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
@@ -31,6 +32,9 @@ class OpenCCDataPlugin : Plugin<Project> {
     private val Project.dataInstallDir
         get() = assetsDir.resolve("shared/opencc")
 
+    private val Project.extraOpenccDir
+        get() = file("data/wanxiang-opencc")
+
     override fun apply(target: Project) {
         registerInstallTask(target)
         registerCleanTask(target)
@@ -41,6 +45,9 @@ class OpenCCDataPlugin : Plugin<Project> {
             project.tasks.register<InstallOpenCCDataTask>(INSTALL_TASK) {
                 inputDir.set(project.dataBaseDir)
                 outputDir.set(project.dataInstallDir)
+                if (project.extraOpenccDir.exists()) {
+                    extraInputDir.set(project.extraOpenccDir)
+                }
             }
         // make sure OpenCC data have been installed before generating data checksums
         project.tasks.getByName(DataChecksumsPlugin.TASK).dependsOn(task)
@@ -64,6 +71,11 @@ class OpenCCDataPlugin : Plugin<Project> {
         @get:PathSensitive(PathSensitivity.RELATIVE)
         @get:InputDirectory
         abstract val inputDir: DirectoryProperty
+
+        @get:Optional
+        @get:PathSensitive(PathSensitivity.RELATIVE)
+        @get:InputDirectory
+        abstract val extraInputDir: DirectoryProperty
 
         @get:OutputDirectory
         abstract val outputDir: DirectoryProperty
@@ -132,6 +144,13 @@ class OpenCCDataPlugin : Plugin<Project> {
                     "\nAdd a generator to GENERATED_DICTS, drop the text dictionary into " +
                     "OpenCC's data/dictionary, or allow-list the name in UNAVAILABLE_DICTS " +
                     "when it cannot be produced at build time."
+            }
+
+            if (extraInputDir.isPresent) {
+                val extra = extraInputDir.get().asFile
+                if (extra.isDirectory) {
+                    extra.copyRecursively(output, overwrite = true)
+                }
             }
         }
 
