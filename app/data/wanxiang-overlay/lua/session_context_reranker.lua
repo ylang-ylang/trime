@@ -3,7 +3,7 @@
 -- for Rime (Linux fcitx5-rime + Android Trime, LuaJIT 2.1 & Lua 5.3/5.4/5.5 compatible).
 --
 -- Mounting in wanxiang.custom.yaml:
---   engine/processors/@before 0: lua_processor@*session_context_reranker*P
+--   engine/processors/@before 1: lua_processor@*session_context_reranker*P
 --   engine/filters/@before 13: lua_filter@*session_context_reranker*F
 
 local byte = string.byte
@@ -11,11 +11,11 @@ local sub = string.sub
 local exp = math.exp
 local floor = math.floor
 local max = math.max
-local min = math.min
 local log_fn = math.log
 
 local LN2 = log_fn(2)
 local BACKSPACE_KEYCODE = 0xff08
+local ESCAPE_KEYCODE = 0xff1b
 local K_NOOP = 2
 
 local SESSION_PROPERTY = "session_context_reranker.session_id"
@@ -69,6 +69,9 @@ local DEFAULTS = {
     max_age_sec = 900.0,
     undo_window_sec = 3.0,
     undo_burst_sec = 1.5,
+    undo_chain_window_sec = 6.0,
+    max_undo_items = 16,
+    suppress_sec = 120.0,
     transition_gap_sec = 30.0,
     window_size = 8,
     min_term_len = 2,
@@ -80,7 +83,8 @@ local DEFAULTS = {
     single_char_factor = 0.50,
     trans_weight = 0.95,
     rank_penalty = 0.04,
-    rank1_threshold = 1.05,
+    rank1_threshold = 1.45,
+    rank1_min_clean_count = 2,
     rank2_threshold = 0.45,
     top1_margin = 0.35,
     active_top1_floor = 0.45,
@@ -233,11 +237,21 @@ local function load_config(config)
     cfg.half_life_sec = read_number(config, "session_context/half_life_sec", DEFAULTS.half_life_sec, 10.0, 86400.0)
     cfg.max_age_sec = read_number(config, "session_context/max_age_sec", DEFAULTS.max_age_sec, cfg.half_life_sec, 86400.0)
     cfg.undo_window_sec = read_number(config, "session_context/undo_window_sec", DEFAULTS.undo_window_sec, 0.0, 30.0)
+    cfg.undo_burst_sec = read_number(config, "session_context/undo_burst_sec", DEFAULTS.undo_burst_sec, 0.2, 10.0)
+    cfg.undo_chain_window_sec = read_number(
+        config,
+        "session_context/undo_chain_window_sec",
+        DEFAULTS.undo_chain_window_sec,
+        cfg.undo_window_sec,
+        30.0
+    )
+    cfg.suppress_sec = read_number(config, "session_context/suppress_sec", DEFAULTS.suppress_sec, 0.0, 3600.0)
     cfg.transition_gap_sec = read_number(config, "session_context/transition_gap_sec", DEFAULTS.transition_gap_sec, 1.0, 300.0)
     cfg.window_size = read_int(config, "session_context/window_size", DEFAULTS.window_size, 2, 20)
     cfg.min_term_len = read_int(config, "session_context/min_term_len", DEFAULTS.min_term_len, 2, 4)
     cfg.max_term_len = read_int(config, "session_context/max_term_len", DEFAULTS.max_term_len, cfg.min_term_len, 8)
     cfg.rank1_threshold = read_number(config, "session_context/rank1_threshold", DEFAULTS.rank1_threshold, 0.2, 5.0)
+    cfg.rank1_min_clean_count = read_int(config, "session_context/rank1_min_clean_count", DEFAULTS.rank1_min_clean_count, 1, 10)
     cfg.rank2_threshold = read_number(config, "session_context/rank2_threshold", DEFAULTS.rank2_threshold, 0.1, cfg.rank1_threshold)
     cfg.debug_comment = read_bool(config, "session_context/debug_comment", DEFAULTS.debug_comment)
     return cfg
@@ -269,7 +283,13 @@ function Core.new_state(cfg, clock_fn)
         commit_seq = 0,
         last_word = nil,
         last_word_time = nil,
-        undo = nil,
+        -- Multi-commit recent undo tail (oldest -> newest) for accurate burst BackSpace alignment
+        undo_tail = {},
+        undo_bs_count = 0,
+        undo_last_bs_time = nil,
+        undo_burst_anchor_time = nil,
+        -- Dynamic wrong-word negative cooldown (word -> suppression record)
+        suppressed = {},
     }
 end
 
@@ -316,10 +336,63 @@ local function push_entry(s, entry)
     return next_idx
 end
 
+-- Checks whether `word` is currently under dynamic wrong-word suppression.
+-- Lifts suppression automatically once the cooldown expires OR once the user
+-- cleanly commits `word` again and leaves it un-backspaced for >= undo_window_sec.
+function Core.is_suppressed(s, word, now_override)
+    if not s or not word then return false end
+    local rec = s.suppressed[word]
+    if not rec then return false end
+    local now = now_override or s.clock()
+    if now >= rec.until_time then
+        s.suppressed[word] = nil
+        return false
+    end
+    if rec.recovery_entry and rec.recovery_entry.active and rec.recovery_time then
+        if (now - rec.recovery_time) >= s.cfg.undo_window_sec then
+            s.suppressed[word] = nil
+            return false
+        end
+    end
+    return true
+end
+
+local function prune_suppressed(s, now)
+    for w, rec in pairs(s.suppressed) do
+        if now >= rec.until_time then
+            s.suppressed[w] = nil
+        elseif rec.recovery_entry and rec.recovery_entry.active and rec.recovery_time
+            and (now - rec.recovery_time) >= s.cfg.undo_window_sec
+        then
+            s.suppressed[w] = nil
+        end
+    end
+end
+
+-- Invalidates ALL active history entries for `word` and registers dynamic cooldown suppression.
+local function suppress_word(s, word, now)
+    if not word or word == "" then return end
+    iter_ring_newest(s, function(entry)
+        if entry.active and entry.text == word then
+            entry.active = false
+            s.active_count = max(0, s.active_count - 1)
+        end
+    end)
+    if s.cfg.suppress_sec and s.cfg.suppress_sec > 0 then
+        s.suppressed[word] = {
+            until_time = now + s.cfg.suppress_sec,
+            since = now,
+            recovery_entry = nil,
+            recovery_time = nil,
+        }
+    end
+    prune_suppressed(s, now)
+end
+
 local function refresh_last_word(s, now)
     local found_word, found_time = nil, nil
     iter_ring_newest(s, function(entry)
-        if entry.active then
+        if entry.active and not Core.is_suppressed(s, entry.text, now) then
             if now - entry.time <= s.cfg.transition_gap_sec then
                 found_word = entry.text
                 found_time = entry.time
@@ -329,6 +402,56 @@ local function refresh_last_word(s, now)
     end)
     s.last_word = found_word
     s.last_word_time = found_time
+end
+
+local function trim_undo_tail_right(s, chars_to_trim)
+    local tail = s.undo_tail
+    while chars_to_trim > 0 and #tail > 0 do
+        local top = tail[#tail]
+        if chars_to_trim >= top.char_len then
+            chars_to_trim = chars_to_trim - top.char_len
+            tail[#tail] = nil
+        else
+            top.char_len = top.char_len - chars_to_trim
+            top.entry = nil
+            top.undone = true
+            chars_to_trim = 0
+        end
+    end
+end
+
+local function prune_undo_tail_left(s, now)
+    local tail = s.undo_tail
+    local n = #tail
+    if n == 0 then return end
+    local max_age = s.cfg.undo_chain_window_sec
+    local max_items = s.cfg.max_undo_items
+    local drop = 0
+    for i = 1, n do
+        if (now - tail[i].commit_time) > max_age or (n - i + 1) > max_items then
+            drop = i
+        else
+            break
+        end
+    end
+    if drop > 0 then
+        local dst = 1
+        for i = drop + 1, n do
+            tail[dst] = tail[i]
+            dst = dst + 1
+        end
+        for i = dst, n do
+            tail[i] = nil
+        end
+    end
+end
+
+function Core.clear_undo(s)
+    if not s then return end
+    s.undo_tail = {}
+    s.undo_bs_count = 0
+    s.undo_last_bs_time = nil
+    s.undo_burst_anchor_time = nil
 end
 
 -- Records one commit event consisting of an ordered list of committed segments/words.
@@ -344,8 +467,17 @@ function Core.record_commit(s, words, now_override)
     s.commit_seq = s.commit_seq + 1
     local seq = s.commit_seq
 
-    local undo_items = {}
+    -- Reconcile any in-flight partial backspace burst with exact character alignment before appending.
+    if s.undo_bs_count > 0 then
+        trim_undo_tail_right(s, s.undo_bs_count)
+        s.undo_bs_count = 0
+        s.undo_last_bs_time = nil
+        s.undo_burst_anchor_time = nil
+    end
+    prune_undo_tail_left(s, now)
+
     local added = 0
+    local tail = s.undo_tail
 
     for i = 1, #words do
         local w = words[i]
@@ -379,12 +511,33 @@ function Core.record_commit(s, words, now_override)
                     active = true,
                 }
                 push_entry(s, entry)
-                undo_items[#undo_items + 1] = {
+                tail[#tail + 1] = {
                     entry = entry,
                     char_len = len,
+                    commit_time = now,
+                    commit_seq = seq,
+                    undone = false,
                 }
-                s.last_word = w
-                s.last_word_time = now
+
+                -- If word is currently suppressed, do NOT lift suppression immediately;
+                -- record this commit as a recovery candidate that only lifts after >= undo_window_sec clean.
+                local sup = s.suppressed[w]
+                if sup then
+                    if now >= sup.until_time then
+                        s.suppressed[w] = nil
+                        s.last_word = w
+                        s.last_word_time = now
+                    else
+                        sup.recovery_entry = entry
+                        sup.recovery_time = now
+                        s.last_word = nil
+                        s.last_word_time = nil
+                    end
+                else
+                    s.last_word = w
+                    s.last_word_time = now
+                end
+
                 added = added + 1
             else
                 -- Non-Han, punctuation, English, single-char, or over-length segment:
@@ -393,67 +546,70 @@ function Core.record_commit(s, words, now_override)
                 s.last_word_time = nil
                 local clen = utf8_char_count(w)
                 if clen > 0 then
-                    undo_items[#undo_items + 1] = {
+                    tail[#tail + 1] = {
                         entry = nil,
                         char_len = clen,
+                        commit_time = now,
+                        commit_seq = seq,
+                        undone = false,
                     }
                 end
             end
         end
     end
 
-    if added > 0 then
-        s.undo = {
-            commit_seq = seq,
-            commit_time = now,
-            last_bs_time = nil,
-            bs_count = 0,
-            items = undo_items,
-        }
-    else
-        s.undo = nil
-    end
-
+    prune_undo_tail_left(s, now)
     return added
 end
 
 -- Called when empty-preedit BackSpace is pressed.
--- Invalidates only the entry currently being erased from the latest commit,
--- so deleting a 2-char wrong word (2 BackSpaces) removes that wrong word once
--- without touching earlier valid history entries.
+-- Walks the multi-commit undo tail from right (newest) to left (older within undo_chain_window_sec):
+-- deleting a 2-char wrong word removes ONLY that word without touching prior valid words,
+-- while a 5-BackSpace burst across two rapid commits (e.g. 3-char wrong word + 2-char next word)
+-- cleanly undoes and suppresses both erased words.
 function Core.on_empty_backspace(s, now_override)
     if not s or not s.cfg.enabled then return false end
-    local undo = s.undo
-    if not undo then return false end
+    local tail = s.undo_tail
+    local n = #tail
+    if n == 0 then return false end
 
     local now = now_override or s.clock()
-    if undo.bs_count == 0 then
-        if now - undo.commit_time > s.cfg.undo_window_sec then
-            s.undo = nil
+    local cfg = s.cfg
+
+    if s.undo_bs_count == 0 then
+        local newest = tail[n]
+        if (now - newest.commit_time) > cfg.undo_window_sec then
+            Core.clear_undo(s)
             return false
         end
+        s.undo_burst_anchor_time = now
     else
-        if not undo.last_bs_time or (now - undo.last_bs_time) > s.cfg.undo_burst_sec then
-            s.undo = nil
+        if not s.undo_last_bs_time or (now - s.undo_last_bs_time) > cfg.undo_burst_sec then
+            Core.clear_undo(s)
             return false
         end
     end
 
-    undo.bs_count = undo.bs_count + 1
-    undo.last_bs_time = now
+    s.undo_bs_count = s.undo_bs_count + 1
+    s.undo_last_bs_time = now
 
-    local target_offset = undo.bs_count
+    local target_offset = s.undo_bs_count
+    local anchor = s.undo_burst_anchor_time or now
     local cum = 0
+    local reachable_cum = 0
     local invalidated_any = false
 
-    -- Walk commit items from right (tail) to left (head).
-    for i = #undo.items, 1, -1 do
-        local item = undo.items[i]
+    for i = n, 1, -1 do
+        local item = tail[i]
+        if (anchor - item.commit_time) > cfg.undo_chain_window_sec then
+            break
+        end
         local item_start = cum + 1
         cum = cum + item.char_len
-        if target_offset >= item_start and item.entry and item.entry.active then
-            item.entry.active = false
-            s.active_count = max(0, s.active_count - 1)
+        reachable_cum = cum
+        if target_offset >= item_start and item.entry and not item.undone then
+            item.undone = true
+            suppress_word(s, item.entry.text, now)
             invalidated_any = true
         end
     end
@@ -462,17 +618,13 @@ function Core.on_empty_backspace(s, now_override)
         refresh_last_word(s, now)
     end
 
-    -- Once all characters of the latest commit have been backspaced past, close undo window
-    -- so further BackSpaces cannot spill into older valid commits.
-    if target_offset >= cum then
-        s.undo = nil
+    -- Once all reachable characters in the undo tail have been backspaced past, close undo tail
+    -- so further BackSpaces cannot spill into older valid history.
+    if target_offset >= reachable_cum then
+        Core.clear_undo(s)
     end
 
     return invalidated_any
-end
-
-function Core.clear_undo(s)
-    if s then s.undo = nil end
 end
 
 -- Builds decayed session context snapshot at time `now`.
@@ -484,8 +636,12 @@ function Core.build_snapshot(s, now_override)
     local half_life = cfg.half_life_sec
     local max_age = cfg.max_age_sec
     local morph_limit = cfg.morpheme_window
+    local settle_sec = cfg.undo_window_sec
+
+    prune_suppressed(s, now)
 
     local exact_w = {}
+    local exact_clean_count = {}
     local trans_w = {}
     local char_w = {}
     local bigram_w = {}
@@ -494,7 +650,10 @@ function Core.build_snapshot(s, now_override)
     local morph_seen = 0
 
     local active_prev = nil
-    if s.last_word and s.last_word_time and (now - s.last_word_time) <= cfg.transition_gap_sec then
+    if s.last_word and s.last_word_time
+        and (now - s.last_word_time) <= cfg.transition_gap_sec
+        and not Core.is_suppressed(s, s.last_word, now)
+    then
         active_prev = s.last_word
     end
 
@@ -505,12 +664,18 @@ function Core.build_snapshot(s, now_override)
             -- Ring is strictly newest-to-oldest; older entries are also expired.
             return false
         end
+        local t = entry.text
+        if Core.is_suppressed(s, t, now) then
+            return
+        end
         local w = decay_weight(dt, half_life, max_age)
         if w <= 0 then return end
 
         active_seen = active_seen + 1
-        local t = entry.text
         exact_w[t] = (exact_w[t] or 0.0) + w
+        if dt >= settle_sec then
+            exact_clean_count[t] = (exact_clean_count[t] or 0) + 1
+        end
 
         if active_prev and entry.prev_word == active_prev then
             trans_w[t] = (trans_w[t] or 0.0) + w
@@ -536,6 +701,7 @@ function Core.build_snapshot(s, now_override)
 
     return {
         exact_w = exact_w,
+        exact_clean_count = exact_clean_count,
         trans_w = trans_w,
         char_w = char_w,
         bigram_w = bigram_w,
@@ -672,11 +838,12 @@ function Core.rerank_window(s, window, now_override)
         return nil, nil, nil
     end
 
-    local snap = Core.build_snapshot(s, now_override)
+    local now = now_override or s.clock()
+    local snap = Core.build_snapshot(s, now)
     if not snap then return nil, nil, nil end
 
     local top1_score = 0.0
-    if top1_eligible then
+    if top1_eligible and not Core.is_suppressed(s, top1.text, now) then
         top1_score = Core.score_candidate(s, snap, top1.text, top1_chars, top1_len)
     end
 
@@ -691,16 +858,18 @@ function Core.rerank_window(s, window, now_override)
         if cand and cand.start == top1_start and cand._end == top1_end and candidate_type_eligible(cand) then
             local chars, len = split_pure_han(cand.text, cfg.max_term_len)
             if chars and len >= cfg.min_term_len and len <= cfg.max_term_len then
-                local raw, se, sm, st = Core.score_candidate(s, snap, cand.text, chars, len)
-                if i == 2 then
-                    rank2_score = raw
-                end
-                local eff = raw - (i - 1) * cfg.rank_penalty
-                if eff > best_eff then
-                    best_eff = eff
-                    best_idx = i
-                    best_raw = raw
-                    best_e, best_m, best_t = se, sm, st
+                if not Core.is_suppressed(s, cand.text, now) then
+                    local raw, se, sm, st = Core.score_candidate(s, snap, cand.text, chars, len)
+                    if i == 2 then
+                        rank2_score = raw
+                    end
+                    local eff = raw - (i - 1) * cfg.rank_penalty
+                    if eff > best_eff then
+                        best_eff = eff
+                        best_idx = i
+                        best_raw = raw
+                        best_e, best_m, best_t = se, sm, st
+                    end
                 end
             end
         end
@@ -710,6 +879,9 @@ function Core.rerank_window(s, window, now_override)
         return nil, nil, nil
     end
 
+    local best_cand = window[best_idx]
+    local best_clean_count = snap.exact_clean_count[best_cand.text] or 0
+
     local info = {
         from = best_idx,
         eff = best_eff,
@@ -718,11 +890,18 @@ function Core.rerank_window(s, window, now_override)
         morph = best_m,
         trans = best_t,
         top1_score = top1_score,
+        clean_count = best_clean_count,
     }
 
     -- Promotion decision:
-    -- 1) Strong signal -> Rank-1 (guarded when Top-1 is locked or already session-active)
-    if not top1_locked and best_eff >= cfg.rank1_threshold then
+    -- 1) Strong, proven session term -> Rank-1:
+    --    Strictly requires >= rank1_min_clean_count settled clean commits (>= undo_window_sec old,
+    --    never suppressed) AND strong effective score + margin over Top-1, so a single accidental
+    --    commit or rapid double-typo can NEVER hijack Rank-1 from Wanxiang's grammar model.
+    if not top1_locked
+        and best_clean_count >= cfg.rank1_min_clean_count
+        and best_eff >= cfg.rank1_threshold
+    then
         local req_margin = (top1_score >= cfg.active_top1_floor) and cfg.active_top1_margin or cfg.top1_margin
         if (best_eff - top1_score) >= req_margin then
             local promoted = window[best_idx]
@@ -735,7 +914,7 @@ function Core.rerank_window(s, window, now_override)
         end
     end
 
-    -- 2) Moderate signal (or blocked from stealing Rank-1) -> Rank-2
+    -- 2) Safe Rank-2 promotion (never disturbs Space / Rank-1 muscle memory)
     if best_idx > 2 and not is_protected_pin(window[2]) and (best_eff - rank2_score) >= cfg.rank2_margin then
         local promoted = window[best_idx]
         for j = best_idx, 3, -1 do
@@ -785,6 +964,11 @@ local function has_predict_panel(ctx)
     local seg = comp.back and comp:back() or nil
     if not seg or not seg.has_tag then return false end
     return seg:has_tag("wanxiang_predict") or seg:has_tag("prediction")
+end
+
+local function is_preedit_starter_key(code)
+    -- Plain lowercase a-z, '/', '`' start Rime composition in Wanxiang without committing to host app.
+    return (code >= 0x61 and code <= 0x7a) or code == 0x2f or code == 0x60
 end
 
 -- Extract committed words using Rime's segmentation/sentence entries when available,
@@ -884,31 +1068,79 @@ function P.func(key, env)
     if key:release() then
         return K_NOOP
     end
-    local ctx = env.engine.context
+
     local code = key.keycode
-    local plain
+    -- Ignore standalone modifier presses
+    if code >= 0xffe1 and code <= 0xffee then
+        return K_NOOP
+    end
+
+    local ctx = env.engine.context
+    local ctrl, alt, super, shift
     if key.ctrl and key.alt and key.super and key.shift then
-        plain = not key:ctrl() and not key:alt() and not key:super() and not key:shift()
+        ctrl = key:ctrl() == true
+        alt = key:alt() == true
+        super = key:super() == true
+        shift = key:shift() == true
     else
         local mods = key.modifier or 0
-        -- Ignore Caps Lock (0x2) and Num Lock (0x10)
-        plain = (mods == 0 or mods == 2 or mods == 16 or mods == 18)
+        -- X11 modifier masks: Shift=1, Lock=2, Control=4, Alt/Mod1=8, NumLock=16, Mod4/Super=64
+        shift = (floor(mods / 1) % 2) == 1
+        ctrl = (floor(mods / 4) % 2) == 1
+        alt = (floor(mods / 8) % 2) == 1
+        super = (floor(mods / 64) % 2) == 1
     end
+    local plain = not ctrl and not alt and not super and not shift
 
+    local composing = ctx:is_composing()
+    local input = ctx.input or ""
+    local in_preedit = composing or input ~= ""
+    local predict_open = has_predict_panel(ctx)
+
+    -- 1. Plain BackSpace
     if plain and code == (env._bs_keycode or BACKSPACE_KEYCODE) then
-        local composing = ctx:is_composing()
-        local input = ctx.input or ""
-        if not composing and input == "" and not has_predict_panel(ctx) then
+        if not in_preedit and not predict_open then
             Core.on_empty_backspace(s)
         end
-    elseif s.undo then
-        -- Any non-modifier key (other than BackSpace) breaks the undo window.
-        local is_modifier_only = (code >= 0xffe1 and code <= 0xffee)
-        if not is_modifier_only then
-            Core.clear_undo(s)
-        end
+        -- While in_preedit or predict_open, BackSpace edits/aborts preedit or dismisses the
+        -- predict panel without erasing committed host-app text: keep undo_tail intact!
+        return K_NOOP
     end
 
+    if #s.undo_tail == 0 then
+        return K_NOOP
+    end
+
+    -- 2. Active Rime preedit: keys act on preedit (commits update undo_tail via commit_notifier;
+    --    aborts via Escape/BackSpace leave host-app text untouched). Keep undo_tail intact!
+    if in_preedit then
+        return K_NOOP
+    end
+
+    local ascii_mode = (ctx.get_option and ctx:get_option("ascii_mode")) == true
+
+    -- 3. Wanxiang predict panel open (input == ""): Escape dismisses panel, digits/space commit,
+    --    Chinese printable starter clears panel and starts composing.
+    if predict_open then
+        if plain and (code == ESCAPE_KEYCODE
+            or (code >= 0x30 and code <= 0x39)
+            or code == 0x20
+            or (not ascii_mode and is_preedit_starter_key(code)))
+        then
+            return K_NOOP
+        end
+        Core.clear_undo(s)
+        return K_NOOP
+    end
+
+    -- 4. Idle empty preedit: starting a new Chinese preedit (e.g. reflexively pressing next key
+    --    before realizing previous commit was wrong and aborting it) does NOT alter host-app text.
+    if not ascii_mode and plain and is_preedit_starter_key(code) then
+        return K_NOOP
+    end
+
+    -- Any navigation, shortcut, direct ASCII, Return, Space, or punctuation breaks cursor alignment.
+    Core.clear_undo(s)
     return K_NOOP
 end
 

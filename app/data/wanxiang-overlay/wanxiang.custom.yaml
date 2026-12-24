@@ -12,6 +12,9 @@ patch:
       - wanxiang_algebra:/26jian
   menu/page_size: 7
   grammar/language: wanxiang-lts-zh-hans
+  # 防止 1-2 码单字因误上屏在 userdb 形成永久锁死/模糊音反压精确音；2 字及以上词组/长句保留完整动态调频
+  translator/disable_user_dict_for_patterns:
+    - "^[a-z]{1,2}$"
 
   # 诊断日志（纯本地 JSONL，0600 权限，enabled: false 时零 I/O 零开销）
   engine/processors/@before 0: lua_processor@*diagnostic_logger*P
@@ -26,8 +29,12 @@ patch:
     half_life_sec: 300
     max_age_sec: 900
     undo_window_sec: 3
+    undo_chain_window_sec: 6
+    suppress_sec: 120
     transition_gap_sec: 30
     window_size: 8
+    rank1_threshold: 1.45
+    rank1_min_clean_count: 2
     debug_comment: false
   diagnostic_log:
     enabled: true
