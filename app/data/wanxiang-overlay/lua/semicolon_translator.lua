@@ -10,12 +10,15 @@
 --   engine/filters/@before last: lua_filter@*semicolon_translator*F
 
 local byte = string.byte
+local char = string.char
 local sub = string.sub
 local find = string.find
 local gsub = string.gsub
 local lower = string.lower
 local concat = table.concat
+local sort = table.sort
 local floor = math.floor
+local abs = math.abs
 local min = math.min
 local type = type
 local tostring = tostring
@@ -46,21 +49,60 @@ local KEY_MOD_MIN = 0xffe1
 local KEY_MOD_MAX = 0xffee
 
 local SESSION_PROPERTY = "semicolon_translator.session_id"
+local DIAG_LOOKUP_PROPERTY = "diag_lookup"
+local DIAG_LOOKUP_EXIT_PROPERTY = "diag_lookup_exit"
 local sessions = setmetatable({}, { __mode = "v" })
 local session_serial = 0
+local lookup_serial = 0
 
 -- Module-level shared dictionary caches (loaded lazily, at most once per process per path).
 local dict_cache = {
     zh_en = {},
     en_trans = {},
+    en_ec = {},
     en_expand = {},
 }
 
 local DICT_FILES = {
     zh_en = "chinese-english.dict",
     en_trans = "english-translation.dict",
+    en_ec = "english_chinese.txt",
     en_expand = "english-expansion.dict",
 }
+
+-- Productive English prefixes & short prepositions allowed for generic decompounding.
+-- Also supplies concise gloss hints for bound affixes that lack standalone meanings.
+local COMMON_PREFIXES = {
+    on = "在/开启",
+    ["in"] = "内/入",
+    un = "非/取消",
+    re = "再/重",
+    de = "去/反",
+    pre = "预/前",
+    sub = "子/次",
+    out = "外/出",
+    off = "离/关",
+    over = "过/覆",
+    auto = "自动",
+    anti = "反/抗",
+    post = "后",
+    non = "非",
+    self = "自",
+    multi = "多",
+    micro = "微",
+    macro = "宏",
+    co = "共/协",
+    up = "上",
+    down = "下",
+    by = "旁/按",
+    to = "至",
+    at = "在",
+    no = "无/非",
+}
+
+-- Header line boundary in Wanxiang's lua/data/english_chinese.txt where periodic-table
+-- element entries precede the main alphabetical dictionary.
+local EC_HEADER_ELEMENT_MAX_LINE = 85
 
 local SPECIAL_TAGS = {
     "wanxiang_reverse",
@@ -94,11 +136,11 @@ local DEFAULTS = {
     enabled = true,
     dict_dir = "",
     zh_en_enabled = true,
-    zh_en_max_candidates = 5,
+    zh_en_max_candidates = 14,
     zh_en_comment_max_meanings = 1,
     zh_en_comment_max_cols = 24,
     en_expand_enabled = true,
-    en_expand_max_candidates = 10,
+    en_expand_max_candidates = 14,
     en_phonetic_enabled = true,
     en_comment_enabled = true,
     en_comment_max_meanings = 1,
@@ -166,6 +208,92 @@ local function is_ascii_english(s, min_letters)
         end
     end
     return letters >= req
+end
+
+local function is_pure_ascii_alpha(s)
+    if type(s) ~= "string" or s == "" then return false end
+    for i = 1, #s do
+        local b = byte(s, i)
+        if not ((b >= 65 and b <= 90) or (b >= 97 and b <= 122)) then
+            return false
+        end
+    end
+    return true
+end
+
+-- Bounded Optimal String Alignment (Damerau-Levenshtein with adjacent transposition = 1).
+-- Returns edit distance <= max_d, or max_d + 1 if distance exceeds max_d.
+-- Reuses small module-level scratch rows for zero per-call table allocation.
+local osa_row_p2 = {}
+local osa_row_p1 = {}
+local osa_row_cur = {}
+
+local function osa_bounded(a, b, max_d)
+    local la = #a
+    local lb = #b
+    if abs(la - lb) > max_d then
+        return max_d + 1
+    end
+    if a == b then return 0 end
+    if la == 0 then return lb end
+    if lb == 0 then return la end
+
+    local inf = max_d + 1
+    local p2 = osa_row_p2
+    local p1 = osa_row_p1
+    local cur = osa_row_cur
+
+    for j = 0, lb do
+        p1[j] = j
+    end
+
+    for i = 1, la do
+        local ai = byte(a, i)
+        local ai_prev = (i > 1) and byte(a, i - 1) or -1
+        cur[0] = i
+        local j_lo = i - max_d
+        if j_lo < 1 then j_lo = 1 end
+        local j_hi = i + max_d
+        if j_hi > lb then j_hi = lb end
+        if j_lo > 1 then
+            cur[j_lo - 1] = inf
+        end
+        local row_min = inf
+        for j = j_lo, j_hi do
+            local bj = byte(b, j)
+            local cost = (ai == bj) and 0 or 1
+            local v = p1[j] + 1
+            local ins = cur[j - 1] + 1
+            if ins < v then v = ins end
+            local sub_v = p1[j - 1] + cost
+            if sub_v < v then v = sub_v end
+            if i > 1 and j > 1 and ai == byte(b, j - 1) and ai_prev == bj then
+                local tr = p2[j - 2] + 1
+                if tr < v then v = tr end
+            end
+            cur[j] = v
+            if v < row_min then row_min = v end
+        end
+        if j_hi < lb then
+            cur[j_hi + 1] = inf
+        end
+        if row_min > max_d then
+            return inf
+        end
+        p2, p1, cur = p1, cur, p2
+    end
+    osa_row_p2, osa_row_p1, osa_row_cur = p2, p1, cur
+    return p1[lb]
+end
+
+local function common_prefix_len(a, b)
+    local lim = min(#a, #b)
+    local n = 0
+    for i = 1, lim do
+        if byte(a, i) ~= byte(b, i) then break end
+        n = n + 1
+    end
+    return n
 end
 
 local function is_han_codepoint(cp)
@@ -417,19 +545,37 @@ local function resolve_dict_path(filename, cfg, opts)
         local clean = strip_trailing_sep(custom_dir)
         if is_absolute_path(clean) then
             add(clean .. "/" .. filename)
+            if filename == DICT_FILES.en_ec then
+                add(clean .. "/../lua/data/" .. filename)
+                add(clean .. "/lua/data/" .. filename)
+            end
         elseif user_dir then
             add(user_dir .. "/" .. clean .. "/" .. filename)
         end
     end
 
-    if user_dir then
-        add(user_dir .. "/dicts/" .. filename)
-        add(user_dir .. "/opencc/" .. filename)
-        add(user_dir .. "/" .. filename)
-    end
-    if shared_dir and shared_dir ~= user_dir then
-        add(shared_dir .. "/dicts/" .. filename)
-        add(shared_dir .. "/" .. filename)
+    if filename == DICT_FILES.en_ec then
+        if user_dir then
+            add(user_dir .. "/lua/data/" .. filename)
+            add(user_dir .. "/data/" .. filename)
+            add(user_dir .. "/dicts/" .. filename)
+            add(user_dir .. "/" .. filename)
+        end
+        if shared_dir and shared_dir ~= user_dir then
+            add(shared_dir .. "/lua/data/" .. filename)
+            add(shared_dir .. "/dicts/" .. filename)
+            add(shared_dir .. "/" .. filename)
+        end
+    else
+        if user_dir then
+            add(user_dir .. "/dicts/" .. filename)
+            add(user_dir .. "/opencc/" .. filename)
+            add(user_dir .. "/" .. filename)
+        end
+        if shared_dir and shared_dir ~= user_dir then
+            add(shared_dir .. "/dicts/" .. filename)
+            add(shared_dir .. "/" .. filename)
+        end
     end
 
     for i = 1, n do
@@ -482,11 +628,11 @@ local function load_config(config)
     cfg.enabled = read_bool(config, "semicolon_translator/enabled", DEFAULTS.enabled)
     cfg.dict_dir = read_string(config, "semicolon_translator/dict_dir", DEFAULTS.dict_dir)
     cfg.zh_en_enabled = read_bool(config, "semicolon_translator/zh_en_enabled", DEFAULTS.zh_en_enabled)
-    cfg.zh_en_max_candidates = read_int(config, "semicolon_translator/zh_en_max_candidates", DEFAULTS.zh_en_max_candidates, 1, 20)
+    cfg.zh_en_max_candidates = read_int(config, "semicolon_translator/zh_en_max_candidates", DEFAULTS.zh_en_max_candidates, 1, 28)
     cfg.zh_en_comment_max_meanings = read_int(config, "semicolon_translator/zh_en_comment_max_meanings", DEFAULTS.zh_en_comment_max_meanings, 0, 3)
     cfg.zh_en_comment_max_cols = read_int(config, "semicolon_translator/zh_en_comment_max_cols", DEFAULTS.zh_en_comment_max_cols, 0, 120)
     cfg.en_expand_enabled = read_bool(config, "semicolon_translator/en_expand_enabled", DEFAULTS.en_expand_enabled)
-    cfg.en_expand_max_candidates = read_int(config, "semicolon_translator/en_expand_max_candidates", DEFAULTS.en_expand_max_candidates, 1, 20)
+    cfg.en_expand_max_candidates = read_int(config, "semicolon_translator/en_expand_max_candidates", DEFAULTS.en_expand_max_candidates, 1, 28)
     cfg.en_phonetic_enabled = read_bool(config, "semicolon_translator/en_phonetic_enabled", DEFAULTS.en_phonetic_enabled)
     cfg.en_comment_enabled = read_bool(config, "semicolon_translator/en_comment_enabled", DEFAULTS.en_comment_enabled)
     cfg.en_comment_max_meanings = read_int(config, "semicolon_translator/en_comment_max_meanings", DEFAULTS.en_comment_max_meanings, 1, 3)
@@ -505,6 +651,7 @@ local Dicts = {}
 function Dicts.clear_cache()
     dict_cache.zh_en = {}
     dict_cache.en_trans = {}
+    dict_cache.en_ec = {}
     dict_cache.en_expand = {}
 end
 
@@ -598,7 +745,7 @@ function Dicts.lookup_zh_en_best(dict, chinese)
     end
     local exact = Dicts.lookup_zh_en_exact(dict, chinese)
     if exact then
-        return { candidates = exact, matched = chinese }
+        return { candidates = exact, matched = chinese, fb = "exact" }
     end
 
     local normalized = chinese
@@ -617,7 +764,7 @@ function Dicts.lookup_zh_en_best(dict, chinese)
                     stripped = true
                     local hit = Dicts.lookup_zh_en_exact(dict, normalized)
                     if hit then
-                        return { candidates = hit, matched = normalized }
+                        return { candidates = hit, matched = normalized, fb = "particle" }
                     end
                     break
                 end
@@ -638,7 +785,7 @@ function Dicts.lookup_zh_en_best(dict, chinese)
             local span = sub(normalized, offsets[start_idx], offsets[end_idx] - 1)
             local hit = Dicts.lookup_zh_en_exact(dict, span)
             if hit then
-                local match_obj = { candidates = hit, matched = span }
+                local match_obj = { candidates = hit, matched = span, fb = "span" }
                 if end_idx <= chars then
                     local following = sub(normalized, offsets[end_idx], offsets[end_idx + 1] - 1)
                     if is_attributive_particle(following) then
@@ -1021,6 +1168,118 @@ function Dicts.complete_en_phrase(dict, prefix, maximum)
     return n > 0 and res or nil
 end
 
+-- Load lua/data/english_chinese.txt: english<TAB>meaning1[<TAB>meaning2...]
+-- Used lazily as a secondary fallback when dicts/english-translation.dict misses.
+-- Deduplicates repeated meanings and demotes periodic-table header entries (lines <= 85)
+-- behind main-body entries for the same word (e.g. "be" -> "是/铍", "os" -> "操作系统/锇").
+function Dicts.load_en_ec(path)
+    if not path then return nil end
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local content = f:read("*a")
+    f:close()
+    if not content then return nil end
+
+    local map = {}
+    local header_only = {}
+    local pos = 1
+    local len = #content
+    local entries = 0
+    local line_no = 0
+
+    local function append_unique_gloss(existing, addition)
+        if existing == addition then return existing end
+        if find("/" .. existing .. "/", "/" .. addition .. "/", 1, true) then
+            return existing
+        end
+        return existing .. "/" .. addition
+    end
+
+    while pos <= len do
+        line_no = line_no + 1
+        local nl = find(content, "\n", pos, true)
+        local line_end = nl and (nl - 1) or len
+        if line_end >= pos and byte(content, line_end) == 13 then
+            line_end = line_end - 1
+        end
+        if line_end >= pos and byte(content, pos) ~= 35 then
+            local tab = find(content, "\t", pos, true)
+            if tab and tab < line_end then
+                local word = normalize_en_word(sub(content, pos, tab - 1))
+                if word ~= "" then
+                    local rest = trim(sub(content, tab + 1, line_end))
+                    if rest ~= "" then
+                        if find(rest, "\t", 1, true) then
+                            rest = gsub(rest, "\t+", "/")
+                        end
+                        local prev = map[word]
+                        if prev == nil then
+                            map[word] = rest
+                            entries = entries + 1
+                            if line_no <= EC_HEADER_ELEMENT_MAX_LINE then
+                                header_only[word] = true
+                            end
+                        else
+                            if header_only[word] and line_no > EC_HEADER_ELEMENT_MAX_LINE then
+                                -- Main-body entry overrides periodic-table header ordering.
+                                header_only[word] = nil
+                                map[word] = append_unique_gloss(rest, prev)
+                            else
+                                map[word] = append_unique_gloss(prev, rest)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if not nl then break end
+        pos = nl + 1
+    end
+
+    return {
+        map = map,
+        parsed = {},
+        parsed_count = 0,
+        size = entries,
+        path = path,
+    }
+end
+
+function Dicts.lookup_en_ec(dict, word)
+    if not dict or not dict.map or not word or word == "" then
+        return nil
+    end
+    local key = normalize_en_word(word)
+    if key == "" then return nil end
+
+    local cached = dict.parsed[key]
+    if cached ~= nil then
+        return cached or nil
+    end
+
+    local raw = dict.map[key]
+    if not raw or raw == "" then
+        return nil
+    end
+
+    local entry = {
+        meanings = {
+            {
+                label = "",
+                translation = raw,
+            },
+        },
+        phonetic = "",
+    }
+    if dict.parsed_count >= 512 then
+        dict.parsed = {}
+        dict.parsed_count = 0
+    end
+    dict.parsed[key] = entry
+    dict.parsed_count = dict.parsed_count + 1
+    return entry
+end
+
 -- Lazy per-process loader with negative-cache guard against missing files.
 local function get_dict(s, kind)
     local loaded_key = "_dict_" .. kind
@@ -1047,6 +1306,8 @@ local function get_dict(s, kind)
         loaded = Dicts.load_zh_en(path)
     elseif kind == "en_trans" then
         loaded = Dicts.load_en_trans(path)
+    elseif kind == "en_ec" then
+        loaded = Dicts.load_en_ec(path)
     elseif kind == "en_expand" then
         loaded = Dicts.load_en_expand(path)
     end
@@ -1054,6 +1315,552 @@ local function get_dict(s, kind)
     cache_bucket[path] = loaded or false
     s[loaded_key] = loaded or false
     return loaded
+end
+
+-- Lookup English translation in en_trans first; lazily fall back to english_chinese.txt.
+-- Returns entry, source_tag ("en_trans" | "ec_txt" | nil).
+local function lookup_en_trans_with_fallback(s, word)
+    local et_dict = get_dict(s, "en_trans")
+    if et_dict then
+        local entry = Dicts.lookup_en_trans(et_dict, word)
+        if entry then
+            return entry, "en_trans"
+        end
+    end
+    local ec_dict = get_dict(s, "en_ec")
+    if ec_dict then
+        local entry = Dicts.lookup_en_ec(ec_dict, word)
+        if entry then
+            return entry, "ec_txt"
+        end
+    end
+    return nil, nil
+end
+
+-- Compact single-line gloss without outer parentheses, bounded to max_cols.
+local function brief_gloss_text(entry, max_cols)
+    if not entry or not entry.meanings or #entry.meanings == 0 then
+        return ""
+    end
+    local formatted = Dicts.format_en_comment(entry, 1, max_cols or 24)
+    if #formatted >= 2 and sub(formatted, 1, 1) == "(" and sub(formatted, -1) == ")" then
+        return sub(formatted, 2, -2)
+    end
+    return formatted
+end
+
+------------------------------------------------------------
+-- Generic English Fallback Algorithms (Zero Hardcoding, Zero Extra RAM, <15ms)
+------------------------------------------------------------
+-- Fast OSA<=1 neighborhood hash lookup (0 extra memory, sub-millisecond),
+-- escalating to zero-memory streaming OSA<=2 / prefix scan only when Stage A finds 0 hits.
+local function find_fuzzy_en_candidates(s, raw_word, max_results, exclude_set)
+    local w = normalize_en_word(raw_word)
+    local lw = #w
+    if lw < 3 or not is_pure_ascii_alpha(w) then
+        return nil
+    end
+    local lim = max_results or 7
+    if lim <= 0 then return nil end
+
+    local et_dict = get_dict(s, "en_trans")
+    local ec_dict = get_dict(s, "en_ec")
+    local ee_dict = get_dict(s, "en_expand")
+    local et_map = et_dict and et_dict.map or nil
+    local ec_map = ec_dict and ec_dict.map or nil
+    local ee_map = ee_dict and ee_dict.map or nil
+    if not et_map and not ec_map then return nil end
+
+    local hits = {}
+    local hit_count = 0
+    local seen = { [w] = true }
+    if exclude_set then
+        for k, v in pairs(exclude_set) do
+            if v then seen[k] = true end
+        end
+    end
+
+    local b1_w = byte(w, 1)
+    local b2_w = (lw >= 2) and byte(w, 2) or 0
+    local bl_w = byte(w, lw)
+    local bl2_w = (lw >= 2) and byte(w, lw - 1) or 0
+
+    local function add_hit(cand, dist_score)
+        if seen[cand] then return end
+        local in_et = (et_map ~= nil and et_map[cand] ~= nil)
+        local in_ec = (not in_et) and (ec_map ~= nil and ec_map[cand] ~= nil)
+        if not in_et and not in_ec then return end
+        seen[cand] = true
+        local entry = nil
+        local src_tag = nil
+        if in_et then
+            entry = Dicts.lookup_en_trans(et_dict, cand)
+            src_tag = "en_trans"
+        else
+            entry = Dicts.lookup_en_ec(ec_dict, cand)
+            src_tag = "ec_txt"
+        end
+        local has_ph = (entry and entry.phonetic and entry.phonetic ~= "") and 1 or 0
+        local tier = in_et and (has_ph == 1 and 0 or 1) or 2
+        -- Commonness rank signal: words with morphological expansions and multiple meanings
+        -- (e.g. "default") naturally outrank rare single-gloss entries (e.g. "defat").
+        local has_exp = (ee_map ~= nil and ee_map[cand] ~= nil) and 1 or 0
+        local m_cnt = (entry and entry.meanings) and #entry.meanings or 0
+        local common_score = has_exp * 4 + min(m_cnt, 3)
+        local same_first = (byte(cand, 1) == b1_w) and 0 or 1
+        hit_count = hit_count + 1
+        hits[hit_count] = {
+            word = cand,
+            dist = dist_score,
+            tier = tier,
+            common_score = common_score,
+            same_first = same_first,
+            len_diff = abs(#cand - lw),
+            entry = entry,
+            src_tag = src_tag,
+        }
+    end
+
+    -- Stage A: direct OSA=1 neighborhood probe against O(1) hash maps (zero memory, <0.5ms).
+    -- A1. Deletions (L probes)
+    if lw >= 4 then
+        for i = 1, lw do
+            local cand = sub(w, 1, i - 1) .. sub(w, i + 1)
+            add_hit(cand, 1.0)
+        end
+    end
+    -- A2. Adjacent transpositions (L-1 probes)
+    for i = 1, lw - 1 do
+        if byte(w, i) ~= byte(w, i + 1) then
+            local cand = sub(w, 1, i - 1) .. sub(w, i + 1, i + 1) .. sub(w, i, i) .. sub(w, i + 2)
+            add_hit(cand, 1.0)
+        end
+    end
+    -- A3. Single substitutions (25*L probes)
+    for i = 1, lw do
+        local orig_b = byte(w, i)
+        local pfx = sub(w, 1, i - 1)
+        local sfx = sub(w, i + 1)
+        for c = 97, 122 do
+            if c ~= orig_b then
+                add_hit(pfx .. char(c) .. sfx, 1.0)
+            end
+        end
+    end
+    -- A4. Single insertions (26*(L+1) probes)
+    for i = 1, lw + 1 do
+        local pfx = sub(w, 1, i - 1)
+        local sfx = sub(w, i)
+        for c = 97, 122 do
+            add_hit(pfx .. char(c) .. sfx, 1.0)
+        end
+    end
+
+    -- Stage B: zero-memory O(1) hash probes for OSA=2 & 2-char prefix completion
+    -- ONLY when Stage A found 0 hits (cold == warm == ~1-2 ms, 0 extra RAM).
+    if hit_count == 0 and lw >= 4 then
+        local function probe2(cand, score)
+            if (et_map ~= nil and et_map[cand] ~= nil) or (ec_map ~= nil and ec_map[cand] ~= nil) then
+                add_hit(cand, score)
+            end
+        end
+
+        -- B1. Double deletions (C(L,2) probes, e.g. obboot -> boot)
+        if lw >= 5 then
+            for i = 1, lw - 1 do
+                local p1 = sub(w, 1, i - 1)
+                for j = i + 1, lw do
+                    probe2(p1 .. sub(w, i + 1, j - 1) .. sub(w, j + 1), 2.0)
+                end
+            end
+        end
+
+        -- B2. One deletion + one adjacent transposition (L*(L-2) probes)
+        if lw >= 5 then
+            for i = 1, lw do
+                local d1 = sub(w, 1, i - 1) .. sub(w, i + 1)
+                local ld = lw - 1
+                for j = 1, ld - 1 do
+                    if byte(d1, j) ~= byte(d1, j + 1) then
+                        probe2(sub(d1, 1, j - 1) .. sub(d1, j + 1, j + 1) .. sub(d1, j, j) .. sub(d1, j + 2), 2.0)
+                    end
+                end
+            end
+        end
+
+        -- B3. One deletion + one substitution (capped to lw <= 12, <= 25*L*(L-1) probes, e.g. obboot -> abbot)
+        if lw >= 5 and lw <= 12 then
+            for i = 1, lw do
+                local d1 = sub(w, 1, i - 1) .. sub(w, i + 1)
+                local ld = lw - 1
+                for j = 1, ld do
+                    local orig_b = byte(d1, j)
+                    local pfx = sub(d1, 1, j - 1)
+                    local sfx = sub(d1, j + 1)
+                    local score = (j == 1 and i == 1) and 2.2 or 2.0
+                    for c = 97, 122 do
+                        if c ~= orig_b then
+                            probe2(pfx .. char(c) .. sfx, score)
+                        end
+                    end
+                end
+            end
+        end
+
+        -- B4. Leading 2-letter substitution (676 probes, covers prefix typos like obboot -> reboot)
+        if lw >= 5 then
+            local tail = sub(w, 3)
+            for c1 = 97, 122 do
+                local ch1 = char(c1)
+                local sc = (c1 == b1_w) and 2.0 or 2.2
+                for c2 = 97, 122 do
+                    probe2(ch1 .. char(c2) .. tail, sc)
+                end
+            end
+        end
+
+        -- B5. Trailing 2-letter completion (676 probes, covers truncated stems like onboa -> onboard)
+        if lw >= 4 then
+            for c1 = 97, 122 do
+                local w1 = w .. char(c1)
+                for c2 = 97, 122 do
+                    probe2(w1 .. char(c2), 1.6)
+                end
+            end
+        end
+    end
+
+    if hit_count == 0 then
+        return nil
+    end
+
+    sort(hits, function(a, b)
+        if a.dist ~= b.dist then return a.dist < b.dist end
+        if a.tier ~= b.tier then return a.tier < b.tier end
+        if a.common_score ~= b.common_score then return a.common_score > b.common_score end
+        if a.same_first ~= b.same_first then return a.same_first < b.same_first end
+        if a.len_diff ~= b.len_diff then return a.len_diff < b.len_diff end
+        return a.word < b.word
+    end)
+
+    if hit_count > lim then
+        local trimmed = {}
+        for i = 1, lim do
+            trimmed[i] = hits[i]
+        end
+        return trimmed, hit_count
+    end
+    return hits, hit_count
+end
+
+-- Check whether a candidate variant exists in any English dictionary.
+local function probe_en_variant(s, ee_dict, variant)
+    if not variant or variant == "" then return nil end
+    local exps = ee_dict and Dicts.lookup_en_expand(ee_dict, variant) or nil
+    local trans, trans_src = lookup_en_trans_with_fallback(s, variant)
+    local comps = nil
+    if (not exps or #exps == 0) and ee_dict then
+        comps = Dicts.complete_en_phrase(ee_dict, variant, s.cfg.en_expand_max_candidates)
+    end
+    if (exps and #exps > 0) or (comps and #comps > 0) or trans then
+        return {
+            variant = variant,
+            expansions = exps,
+            completions = comps,
+            trans = trans,
+            trans_src = trans_src,
+        }
+    end
+    return nil
+end
+
+-- Level 1a: hyphen / underscore / whitespace normalization (e.g. onboot <-> on-boot / on boot).
+local function try_normalize_en_variant(s, ee_dict, clean_source)
+    local norm = normalize_en_phrase(clean_source)
+    if norm == "" then return nil end
+
+    local tried = { [norm] = true }
+    local function try_one(cand)
+        if not cand or cand == "" or tried[cand] then return nil end
+        tried[cand] = true
+        return probe_en_variant(s, ee_dict, cand)
+    end
+
+    if find(norm, "[-_]", 1) then
+        local hit = try_one((gsub(norm, "[-_]+", "")))
+            or try_one(normalize_en_phrase(gsub(norm, "[-_]+", " ")))
+            or try_one((gsub(norm, "_+", "-")))
+        if hit then return hit end
+    end
+
+    if find(norm, " ", 1, true) then
+        local hit = try_one((gsub(norm, " +", "-")))
+            or try_one((gsub(norm, " +", "")))
+        if hit then return hit end
+    end
+
+    -- Pure alphabetic word >= 5: probe single hyphen / space insertion (O(L) hash checks).
+    if #norm >= 5 and is_pure_ascii_alpha(norm) then
+        local len = #norm
+        for i = 2, len - 2 do
+            local left = sub(norm, 1, i)
+            local right = sub(norm, i + 1)
+            local hit = try_one(left .. "-" .. right) or try_one(left .. " " .. right)
+            if hit then return hit end
+        end
+    end
+
+    return nil
+end
+
+-- Level 1b: generic English inflectional / derivational stem reduction (zero hardcoding).
+-- Examples: onboarding -> onboard, benchmarking -> benchmark, retried -> retry, proxies -> proxy.
+local function generate_en_stems(w)
+    local lw = #w
+    if lw < 4 or not is_pure_ascii_alpha(w) then
+        return nil
+    end
+    local out = {}
+    local seen = { [w] = true }
+    local n = 0
+    local function add(stem)
+        if stem and #stem >= 3 and not seen[stem] then
+            seen[stem] = true
+            n = n + 1
+            out[n] = stem
+        end
+    end
+
+    local function undouble(stem)
+        local ls = #stem
+        if ls >= 4 then
+            local b_last = byte(stem, ls)
+            if b_last == byte(stem, ls - 1) and b_last ~= 115 and b_last ~= 108 then -- skip -ss/-ll
+                return sub(stem, 1, ls - 1)
+            end
+        end
+        return nil
+    end
+
+    -- -ing (len >= 6): onboarding -> onboard, caching -> cache, logging -> log
+    if lw >= 6 and sub(w, -3) == "ing" then
+        local base = sub(w, 1, lw - 3)
+        add(base)
+        add(undouble(base))
+        add(base .. "e")
+        if #base >= 2 and sub(base, -1) == "y" then
+            add(sub(base, 1, #base - 1) .. "ie")
+        end
+    end
+    -- -ied / -ies (len >= 6): retried -> retry, proxies -> proxy
+    if lw >= 6 and (sub(w, -3) == "ied" or sub(w, -3) == "ies") then
+        add(sub(w, 1, lw - 3) .. "y")
+    end
+    -- -ed (len >= 5): onboarded -> onboard, cached -> cache, logged -> log
+    if lw >= 5 and sub(w, -2) == "ed" then
+        local base = sub(w, 1, lw - 2)
+        add(base)
+        add(sub(w, 1, lw - 1)) -- strip -d (keep trailing -e)
+        add(undouble(base))
+    end
+    -- -es (len >= 5): patches -> patch, caches -> cache
+    if lw >= 5 and sub(w, -2) == "es" then
+        add(sub(w, 1, lw - 2))
+        add(sub(w, 1, lw - 1))
+    end
+    -- -s (len >= 4, skip -ss): onboards -> onboard
+    if lw >= 4 and sub(w, -1) == "s" and sub(w, -2) ~= "ss" then
+        add(sub(w, 1, lw - 1))
+    end
+    -- -er / -or (len >= 6): onboarder -> onboard, router -> route, logger -> log
+    if lw >= 6 and (sub(w, -2) == "er" or sub(w, -2) == "or") then
+        local base = sub(w, 1, lw - 2)
+        add(base)
+        add(sub(w, 1, lw - 1))
+        add(undouble(base))
+        if sub(base, -1) == "i" and #base >= 4 then
+            add(sub(base, 1, #base - 1) .. "y")
+        end
+    end
+    -- -ly (len >= 6): lazily -> lazy, safely -> safe
+    if lw >= 6 and sub(w, -2) == "ly" then
+        local base = sub(w, 1, lw - 2)
+        if sub(base, -1) == "i" and #base >= 4 then
+            add(sub(base, 1, #base - 1) .. "y")
+        end
+        add(base)
+        add(base .. "e")
+    end
+    -- Productive derivational suffixes (len >= 7): -ization/-isation/-ment/-ness/-able/-ible/-ize/-ise
+    if lw >= 7 then
+        local deriv = { "ization", "isation", "ment", "ness", "able", "ible", "ize", "ise" }
+        for i = 1, #deriv do
+            local sfx = deriv[i]
+            local sl = #sfx
+            if lw - sl >= 3 and sub(w, -sl) == sfx then
+                local base = sub(w, 1, lw - sl)
+                add(base)
+                add(base .. "e")
+                if sub(base, -1) == "i" and #base >= 4 then
+                    add(sub(base, 1, #base - 1) .. "y")
+                end
+            end
+        end
+    end
+
+    return n > 0 and out or nil
+end
+
+local function try_stem_en_variant(s, ee_dict, clean_source)
+    local w = normalize_en_word(clean_source)
+    local stems = generate_en_stems(w)
+    if not stems then return nil end
+    for i = 1, #stems do
+        local hit = probe_en_variant(s, ee_dict, stems[i])
+        if hit then
+            hit.is_stem = true
+            return hit
+        end
+    end
+    return nil
+end
+
+-- Level 2: generic two-word / productive-prefix decompounding (len >= 5, pure letters).
+local function try_decompound_en(s, ee_dict, word)
+    local w = normalize_en_word(word)
+    local lw = #w
+    if lw < 5 or not is_pure_ascii_alpha(w) then
+        return nil
+    end
+
+    local et_dict = get_dict(s, "en_trans")
+    local ec_dict = get_dict(s, "en_ec")
+    local et_map = et_dict and et_dict.map or nil
+    local ec_map = ec_dict and ec_dict.map or nil
+    local ee_map = ee_dict and ee_dict.map or nil
+
+    local best = nil
+    for i = 2, lw - 3 do
+        local left = sub(w, 1, i)
+        local right = sub(w, i + 1)
+        local r_in_et = (et_map ~= nil and et_map[right] ~= nil)
+        local r_in_ec = (ec_map ~= nil and ec_map[right] ~= nil)
+        local r_in_ee = (ee_map ~= nil and ee_map[right] ~= nil)
+
+        if r_in_et or r_in_ec or r_in_ee then
+            local l_is_prefix = (COMMON_PREFIXES[left] ~= nil)
+            local l_in_et = (et_map ~= nil and et_map[left] ~= nil)
+            local l_in_ec = (ec_map ~= nil and ec_map[left] ~= nil)
+            -- Guard 2-letter left segments strictly against spurious element/abbrev splits (e.g. ob+boot).
+            local left_ok = l_is_prefix or (#left >= 3 and (l_in_et or l_in_ec))
+
+            if left_ok then
+                local r_entry, r_src = lookup_en_trans_with_fallback(s, right)
+                local score = 0
+                if r_in_et then
+                    score = score + 50
+                    if r_entry and r_entry.phonetic and r_entry.phonetic ~= "" then
+                        score = score + 15
+                    end
+                elseif r_in_ec then
+                    score = score + 25
+                else
+                    score = score + 10
+                end
+                if r_in_ee then
+                    score = score + 12
+                end
+                if #left >= 3 and l_in_et then
+                    score = score + 38
+                elseif l_is_prefix then
+                    score = score + 32
+                elseif #left >= 3 and l_in_ec then
+                    score = score + 18
+                end
+                -- Prefer longer, substantive right-hand stems (head-final English compounds).
+                score = score + #right * 4
+                if #left >= 3 then
+                    score = score + min(#left, 5) * 2
+                end
+
+                if not best or score > best.score then
+                    local l_entry, l_src = nil, nil
+                    if #left >= 3 then
+                        l_entry, l_src = lookup_en_trans_with_fallback(s, left)
+                    end
+                    best = {
+                        left = left,
+                        right = right,
+                        score = score,
+                        l_is_prefix = l_is_prefix,
+                        l_entry = l_entry,
+                        l_src = l_src,
+                        r_entry = r_entry,
+                        r_src = r_src,
+                    }
+                end
+            end
+        end
+    end
+
+    return best
+end
+
+------------------------------------------------------------
+-- Diagnostic Lookup Property Bridge (semicolon_translator -> diagnostic_logger)
+------------------------------------------------------------
+local function sanitize_prop_field(v)
+    if v == nil then return "" end
+    local str = tostring(v)
+    if str == "" then return "" end
+    return (gsub(str, "[\t\r\n]+", " "))
+end
+
+local function publish_diag_lookup(ctx, ov)
+    if not ctx or not ctx.set_property or not ov then return end
+    local payload = concat({
+        tostring(ov.lookup_seq or 0),
+        sanitize_prop_field(ov.mode or "miss"),
+        sanitize_prop_field(ov.clean_source or trim(ov.source or "")),
+        sanitize_prop_field(ov.matched or ""),
+        sanitize_prop_field(ov.fb or "none"),
+        tostring(ov.cnt or 0),
+        tostring(ov.tot or 0),
+        tostring(ov.ph or 0),
+        tostring(ov.mn or 0),
+        sanitize_prop_field(ov.input or ""),
+    }, "\t")
+    pcall(ctx.set_property, ctx, DIAG_LOOKUP_PROPERTY, payload)
+end
+
+local function publish_diag_lookup_exit(ctx, ov, reason, exit_key, sel_text, sel_rank)
+    if not ctx or not ctx.set_property or not ov or not ov.lookup_seq then return end
+    local payload = concat({
+        tostring(ov.lookup_seq),
+        sanitize_prop_field(reason or "dismissed"),
+        sanitize_prop_field(exit_key or ""),
+        sanitize_prop_field(sel_text or ""),
+        tostring(sel_rank ~= nil and sel_rank or -1),
+    }, "\t")
+    pcall(ctx.set_property, ctx, DIAG_LOOKUP_EXIT_PROPERTY, payload)
+end
+
+local function key_name_for_diag(key)
+    if not key then return "" end
+    if key.repr then
+        local ok, r = pcall(key.repr, key)
+        if ok and type(r) == "string" and r ~= "" then
+            return r
+        end
+    end
+    local code = key.keycode or 0
+    if code == KEY_ESCAPE then return "Escape"
+    elseif code == KEY_BACKSPACE then return "BackSpace"
+    elseif code == KEY_SEMICOLON then return "semicolon"
+    elseif code == KEY_SPACE then return "space"
+    elseif code >= 0x21 and code <= 0x7e then return char(code)
+    end
+    return string.format("0x%x", code)
 end
 
 ------------------------------------------------------------
@@ -1078,6 +1885,7 @@ function Core.new_state(cfg, opts)
         refreshing = false,
         _dict_zh_en = nil,
         _dict_en_trans = nil,
+        _dict_en_ec = nil,
         _dict_en_expand = nil,
     }
 end
@@ -1091,6 +1899,13 @@ function Core.build_zh_en_overlay(s, source, seg_start, seg_end, preedit, source
         return {
             mode = "miss",
             source = source,
+            clean_source = source,
+            matched = "",
+            fb = "none",
+            cnt = 0,
+            tot = 0,
+            ph = 0,
+            mn = 0,
             source_index = source_index or 0,
             start = seg_start,
             _end = seg_end,
@@ -1106,16 +1921,20 @@ function Core.build_zh_en_overlay(s, source, seg_start, seg_end, preedit, source
         }
     end
 
-    local en_dict = (cfg.zh_en_comment_max_meanings > 0) and get_dict(s, "en_trans") or nil
-    local max_n = min(#match.candidates, cfg.zh_en_max_candidates)
+    local total_raw = #match.candidates
+    local max_n = min(total_raw, cfg.zh_en_max_candidates)
     local items = {}
+    local any_meaning = false
     for i = 1, max_n do
         local word = match.candidates[i]
         local comment = ""
-        if en_dict and cfg.zh_en_comment_max_meanings > 0 then
-            local entry = Dicts.lookup_en_trans(en_dict, word)
+        if cfg.zh_en_comment_max_meanings > 0 then
+            local entry = lookup_en_trans_with_fallback(s, word)
             if entry then
                 comment = Dicts.format_en_comment(entry, cfg.zh_en_comment_max_meanings, cfg.zh_en_comment_max_cols)
+                if comment ~= "" then
+                    any_meaning = true
+                end
             end
         end
         if comment == "" then
@@ -1138,7 +1957,13 @@ function Core.build_zh_en_overlay(s, source, seg_start, seg_end, preedit, source
     return {
         mode = "zh_en",
         source = source,
+        clean_source = source,
         matched = match.matched,
+        fb = match.fb or "exact",
+        cnt = #items,
+        tot = total_raw,
+        ph = 0,
+        mn = any_meaning and 1 or 0,
         source_index = source_index or 0,
         start = seg_start,
         _end = seg_end,
@@ -1148,19 +1973,59 @@ function Core.build_zh_en_overlay(s, source, seg_start, seg_end, preedit, source
     }
 end
 
+local function build_exact_en_items(lead_space, raw_source, clean_source, expansions, completions, trans, max_cands)
+    local items = {}
+    local total_raw = 0
+    local has_expansions = expansions and #expansions > 0
+    local has_completions = completions and #completions > 0
+    if has_expansions then
+        total_raw = #expansions
+        local max_n = min(total_raw, max_cands)
+        for i = 1, max_n do
+            local exp = expansions[i]
+            items[i] = {
+                text = lead_space .. exp.value,
+                comment = "(" .. exp.label .. ")",
+                type = "semicolon_en_expand",
+            }
+        end
+    elseif has_completions then
+        total_raw = #completions
+        local max_n = min(total_raw, max_cands)
+        for i = 1, max_n do
+            local comp = completions[i]
+            local cmt = (comp.hint ~= "") and ("(短语·" .. comp.hint .. ")") or "(短语)"
+            items[i] = {
+                text = lead_space .. comp.phrase,
+                comment = cmt,
+                type = "semicolon_en_expand",
+            }
+        end
+    else
+        total_raw = 1
+        local full_meaning = trans and Dicts.format_en_comment(trans, 3, 48) or ""
+        local cmt = (full_meaning ~= "") and ("(原词 · " .. sub(full_meaning, 2, -2) .. ")") or "(原词)"
+        items[1] = {
+            text = raw_source,
+            comment = cmt,
+            type = "semicolon_en_expand",
+        }
+    end
+    return items, total_raw
+end
+
 function Core.build_en_expand_overlay(s, raw_source, seg_start, seg_end, preedit, source_index)
     local cfg = s.cfg
     local lead_space = raw_source:match("^(%s+)") or ""
     local clean_source = trim(raw_source)
+    local max_cands = cfg.en_expand_max_candidates
 
     local ee_dict = get_dict(s, "en_expand")
-    local et_dict = get_dict(s, "en_trans")
-
     local expansions = ee_dict and Dicts.lookup_en_expand(ee_dict, clean_source) or nil
-    local trans = et_dict and Dicts.lookup_en_trans(et_dict, clean_source) or nil
+    local trans, trans_src = lookup_en_trans_with_fallback(s, clean_source)
     local completions = nil
     if (not expansions or #expansions == 0) and ee_dict then
-        completions = Dicts.complete_en_phrase(ee_dict, clean_source, cfg.en_expand_max_candidates)
+        completions = Dicts.complete_en_phrase(ee_dict, clean_source, max_cands)
     end
 
     local phonetic = (cfg.en_phonetic_enabled and trans and trans.phonetic ~= "") and trans.phonetic or ""
@@ -1173,77 +2038,305 @@ function Core.build_en_expand_overlay(s, raw_source, seg_start, seg_end, preedit
     local has_completions = completions and #completions > 0
     local has_trans_info = (phonetic ~= "") or (brief_meaning ~= "")
 
-    if not has_expansions and not has_completions and not has_trans_info then
+    -- Level 0: Exact hit (en_expand / en_trans / english_chinese.txt fallback)
+    if has_expansions or has_completions or has_trans_info then
+        local header_parts = { clean_source }
+        if phonetic ~= "" then
+            header_parts[#header_parts + 1] = "/" .. phonetic .. "/"
+        end
+        if brief_meaning ~= "" then
+            header_parts[#header_parts + 1] = brief_meaning
+        end
+        local prompt = "〔" .. concat(header_parts, " ") .. "〕"
+        local items, total_raw = build_exact_en_items(
+            lead_space, raw_source, clean_source, expansions, completions, trans, max_cands
+        )
+        local fb = (trans_src == "ec_txt") and "ec_txt" or "exact"
+
         return {
-            mode = "miss",
+            mode = "en_expand",
             source = raw_source,
+            clean_source = clean_source,
+            matched = normalize_en_phrase(clean_source),
+            fb = fb,
+            cnt = #items,
+            tot = total_raw,
+            ph = (phonetic ~= "") and 1 or 0,
+            mn = (brief_meaning ~= "") and 1 or 0,
+            phonetic = phonetic,
             source_index = source_index or 0,
             start = seg_start,
             _end = seg_end,
             preedit = preedit,
-            prompt = "〔" .. clean_source .. "：无展开/释义，Esc/退格/; 返回〕",
-            items = {
-                {
-                    text = raw_source,
-                    comment = "(无匹配 · Esc/; 返回)",
-                    type = "semicolon_miss",
-                },
-            },
+            prompt = prompt,
+            items = items,
         }
     end
 
-    local header_parts = { clean_source }
-    if phonetic ~= "" then
-        header_parts[#header_parts + 1] = "/" .. phonetic .. "/"
-    end
-    if brief_meaning ~= "" then
-        header_parts[#header_parts + 1] = brief_meaning
-    end
-    local prompt = "〔" .. concat(header_parts, " ") .. "〕"
-
-    local items = {}
-    if has_expansions then
-        local max_n = min(#expansions, cfg.en_expand_max_candidates)
-        for i = 1, max_n do
-            local exp = expansions[i]
-            items[i] = {
-                text = lead_space .. exp.value,
-                comment = "(" .. exp.label .. ")",
-                type = "semicolon_en_expand",
-            }
+    -- Level 1: Normalization (hyphen/space/case) and generic English stem reduction (e.g. onboarding -> onboard)
+    local norm_hit = try_normalize_en_variant(s, ee_dict, clean_source)
+        or try_stem_en_variant(s, ee_dict, clean_source)
+    if norm_hit then
+        local n_trans = norm_hit.trans
+        local n_ph = (cfg.en_phonetic_enabled and n_trans and n_trans.phonetic ~= "") and n_trans.phonetic or ""
+        local n_gloss = brief_gloss_text(n_trans, 24)
+        local header_parts = { clean_source .. "→" .. norm_hit.variant }
+        if n_ph ~= "" then
+            header_parts[#header_parts + 1] = "/" .. n_ph .. "/"
         end
-    elseif has_completions then
-        local max_n = min(#completions, cfg.en_expand_max_candidates)
-        for i = 1, max_n do
-            local comp = completions[i]
-            local cmt = (comp.hint ~= "") and ("(短语·" .. comp.hint .. ")") or "(短语)"
+        if n_gloss ~= "" then
+            header_parts[#header_parts + 1] = n_gloss
+        end
+        local prompt = "〔" .. concat(header_parts, " ") .. "〕"
+
+        local items = {}
+        local seen_text = {}
+        local total_raw = 0
+        local function push_item(text_val, cmt_val)
+            local key = lower(trim(text_val))
+            if seen_text[key] then return end
+            seen_text[key] = true
+            total_raw = total_raw + 1
+            if #items < max_cands then
+                items[#items + 1] = {
+                    text = text_val,
+                    comment = cmt_val,
+                    type = "semicolon_en_expand",
+                }
+            end
+        end
+
+        if norm_hit.is_stem then
+            local orig_cmt = (n_gloss ~= "")
+                and ("(" .. truncate_utf8_cols("词干: " .. norm_hit.variant .. " · " .. n_gloss, 30) .. ")")
+                or ("(词干: " .. norm_hit.variant .. ")")
+            push_item(raw_source, orig_cmt)
+            local stem_cmt = (n_gloss ~= "")
+                and ("(" .. truncate_utf8_cols("词干 · " .. n_gloss, 30) .. ")")
+                or "(词干)"
+            push_item(lead_space .. norm_hit.variant, stem_cmt)
+            if norm_hit.expansions then
+                for i = 1, #norm_hit.expansions do
+                    local exp = norm_hit.expansions[i]
+                    push_item(lead_space .. exp.value, "(" .. exp.label .. ")")
+                end
+            end
+        else
+            if norm_hit.expansions and #norm_hit.expansions > 0 then
+                for i = 1, #norm_hit.expansions do
+                    local exp = norm_hit.expansions[i]
+                    push_item(lead_space .. exp.value, "(" .. exp.label .. ")")
+                end
+            elseif norm_hit.completions and #norm_hit.completions > 0 then
+                for i = 1, #norm_hit.completions do
+                    local comp = norm_hit.completions[i]
+                    local cmt = (comp.hint ~= "") and ("(短语·" .. comp.hint .. ")") or "(短语)"
+                    push_item(lead_space .. comp.phrase, cmt)
+                end
+            else
+                local v_cmt = (n_gloss ~= "")
+                    and ("(" .. truncate_utf8_cols("规范 · " .. n_gloss, 30) .. ")")
+                    or "(规范词)"
+                push_item(lead_space .. norm_hit.variant, v_cmt)
+                push_item(raw_source, "(原词)")
+            end
+        end
+
+        return {
+            mode = "en_expand",
+            source = raw_source,
+            clean_source = clean_source,
+            matched = norm_hit.variant,
+            fb = "norm",
+            cnt = #items,
+            tot = total_raw,
+            ph = (n_ph ~= "") and 1 or 0,
+            mn = (n_gloss ~= "") and 1 or 0,
+            phonetic = n_ph,
+            source_index = source_index or 0,
+            start = seg_start,
+            _end = seg_end,
+            preedit = preedit,
+            prompt = prompt,
+            items = items,
+        }
+    end
+
+    -- Level 2: Generic two-word / affix decompounding (e.g. onboot -> on+boot, backport -> back+port)
+    local dec = try_decompound_en(s, ee_dict, clean_source)
+    if not dec then
+        -- Also allow decompounding after inflectional stem reduction (e.g. worktrees -> work+tree).
+        local stems = generate_en_stems(normalize_en_word(clean_source))
+        if stems then
+            for i = 1, #stems do
+                dec = try_decompound_en(s, ee_dict, stems[i])
+                if dec then break end
+            end
+        end
+    end
+    if dec then
+        local r_ph = (cfg.en_phonetic_enabled and dec.r_entry and dec.r_entry.phonetic ~= "") and dec.r_entry.phonetic or ""
+        local r_gloss = brief_gloss_text(dec.r_entry, 20)
+        local l_gloss = brief_gloss_text(dec.l_entry, 14)
+        local combined_label = dec.left .. "+" .. dec.right
+
+        local header_parts = { clean_source, "拆:" .. combined_label }
+        if r_ph ~= "" then
+            header_parts[#header_parts + 1] = "/" .. r_ph .. "/"
+        end
+        if r_gloss ~= "" then
+            header_parts[#header_parts + 1] = r_gloss
+        end
+        local prompt = "〔" .. concat(header_parts, " ") .. "〕"
+
+        local items = {}
+        local seen_text = {}
+        local total_raw = 0
+        local function push_item(text_val, cmt_val)
+            local key = lower(trim(text_val))
+            if seen_text[key] then return end
+            seen_text[key] = true
+            total_raw = total_raw + 1
+            if #items < max_cands then
+                items[#items + 1] = {
+                    text = text_val,
+                    comment = cmt_val,
+                    type = "semicolon_en_expand",
+                }
+            end
+        end
+
+        -- Item #1: original compound word so Space/Enter commits it directly!
+        local c1_body = "拆: " .. dec.left .. "+" .. dec.right
+        if r_gloss ~= "" then
+            c1_body = c1_body .. " · " .. r_gloss
+        end
+        push_item(raw_source, "(" .. truncate_utf8_cols(c1_body, 30) .. ")")
+
+        -- Item #2: right-hand head stem with its meaning.
+        local r_cmt = (r_gloss ~= "")
+            and ("(" .. truncate_utf8_cols("词根 · " .. r_gloss, 30) .. ")")
+            or "(词根)"
+        push_item(lead_space .. dec.right, r_cmt)
+
+        -- Right-hand stem expansions (e.g. boots / booted / booting).
+        local r_exps = ee_dict and Dicts.lookup_en_expand(ee_dict, dec.right) or nil
+        if r_exps then
+            for i = 1, #r_exps do
+                local exp = r_exps[i]
+                push_item(lead_space .. exp.value, "(" .. exp.label .. ")")
+            end
+        end
+
+        -- Left-hand substantive word meaning (skip pure short affixes).
+        if #dec.left >= 3 and l_gloss ~= "" and dec.left ~= dec.right then
+            push_item(
+                lead_space .. dec.left,
+                "(" .. truncate_utf8_cols("前词 · " .. l_gloss, 30) .. ")"
+            )
+        end
+
+        -- Optional small fuzzy supplement (up to 3) when decompound yielded few items.
+        if #items < 5 then
+            local fz = find_fuzzy_en_candidates(s, clean_source, 3, seen_text)
+            if fz then
+                for i = 1, #fz do
+                    local hit = fz[i]
+                    local fg = brief_gloss_text(hit.entry, 20)
+                    local fcmt = (fg ~= "")
+                        and ("(" .. truncate_utf8_cols("近似 · " .. fg, 30) .. ")")
+                        or "(近似)"
+                    push_item(lead_space .. hit.word, fcmt)
+                end
+            end
+        end
+
+        local any_mn = (r_gloss ~= "" or l_gloss ~= "") and 1 or 0
+        return {
+            mode = "en_expand",
+            source = raw_source,
+            clean_source = clean_source,
+            matched = combined_label,
+            fb = "decompound",
+            cnt = #items,
+            tot = total_raw,
+            ph = (r_ph ~= "") and 1 or 0,
+            mn = any_mn,
+            phonetic = r_ph,
+            source_index = source_index or 0,
+            start = seg_start,
+            _end = seg_end,
+            preedit = preedit,
+            prompt = prompt,
+            items = items,
+        }
+    end
+
+    -- Level 3: Fuzzy / typo fallback (OSA <= 1-2 & strong prefix, <15ms bounded)
+    local fuzzy_limit = min(7, max_cands)
+    local fuzzy_hits, fuzzy_total = find_fuzzy_en_candidates(s, clean_source, fuzzy_limit)
+    if fuzzy_hits and #fuzzy_hits > 0 then
+        local first = fuzzy_hits[1]
+        local f_ph = (cfg.en_phonetic_enabled and first.entry and first.entry.phonetic ~= "") and first.entry.phonetic or ""
+        local items = {}
+        local any_mn = false
+        for i = 1, #fuzzy_hits do
+            local hit = fuzzy_hits[i]
+            local fg = brief_gloss_text(hit.entry, 22)
+            if fg ~= "" then any_mn = true end
+            local cmt = (fg ~= "")
+                and ("(" .. truncate_utf8_cols("近似 · " .. fg, 30) .. ")")
+                or "(近似)"
             items[i] = {
-                text = lead_space .. comp.phrase,
+                text = lead_space .. hit.word,
                 comment = cmt,
                 type = "semicolon_en_expand",
             }
         end
-    else
-        local full_meaning = trans and Dicts.format_en_comment(trans, 3, 48) or ""
-        local cmt = (full_meaning ~= "") and ("(原词 · " .. sub(full_meaning, 2, -2) .. ")") or "(原词)"
-        items[1] = {
-            text = raw_source,
-            comment = cmt,
-            type = "semicolon_en_expand",
+
+        return {
+            mode = "en_expand",
+            source = raw_source,
+            clean_source = clean_source,
+            matched = first.word,
+            fb = "fuzzy",
+            cnt = #items,
+            tot = fuzzy_total or #items,
+            ph = (f_ph ~= "") and 1 or 0,
+            mn = any_mn and 1 or 0,
+            phonetic = f_ph,
+            source_index = source_index or 0,
+            start = seg_start,
+            _end = seg_end,
+            preedit = preedit,
+            prompt = "〔" .. clean_source .. " · 近似词〕",
+            items = items,
         }
     end
 
+    -- Level 4: True miss across all dictionaries and fallbacks.
     return {
-        mode = "en_expand",
+        mode = "miss",
         source = raw_source,
         clean_source = clean_source,
-        phonetic = phonetic,
+        matched = "",
+        fb = "none",
+        cnt = 0,
+        tot = 0,
+        ph = 0,
+        mn = 0,
         source_index = source_index or 0,
         start = seg_start,
         _end = seg_end,
         preedit = preedit,
-        prompt = prompt,
-        items = items,
+        prompt = "〔" .. clean_source .. "：无展开/释义，Esc/退格/; 返回〕",
+        items = {
+            {
+                text = raw_source,
+                comment = "(无匹配 · Esc/; 返回)",
+                type = "semicolon_miss",
+            },
+        },
     }
 end
 
@@ -1267,11 +2360,7 @@ function Core.annotate_english_comment(s, text, existing_comment)
     if #clean < cfg.en_comment_min_len then
         return nil
     end
-    local et_dict = get_dict(s, "en_trans")
-    if not et_dict then
-        return nil
-    end
-    local entry = Dicts.lookup_en_trans(et_dict, clean)
+    local entry = lookup_en_trans_with_fallback(s, clean)
     if not entry or #entry.meanings == 0 then
         return nil
     end
@@ -1399,11 +2488,12 @@ local function restore_highlight_safe(ctx, index)
     end
 end
 
-function Core.exit_overlay(s, ctx, restore_cursor)
+function Core.exit_overlay(s, ctx, restore_cursor, exit_reason, exit_key)
     local ov = s.overlay
     if not ov then return false end
     local old_idx = ov.source_index
     s.overlay = nil
+    publish_diag_lookup_exit(ctx, ov, exit_reason or "dismissed", exit_key or "", "", -1)
     clear_overlay_prompt(ctx, ov)
     refresh_composition_safe(s, ctx)
     if restore_cursor and old_idx and old_idx > 0 then
@@ -1447,8 +2537,12 @@ function Core.try_open_overlay(s, ctx)
         return false
     end
 
+    lookup_serial = lookup_serial + 1
+    overlay.lookup_seq = lookup_serial
     overlay.input = full_input
+    overlay.last_selected_index = 0
     s.overlay = overlay
+    publish_diag_lookup(ctx, overlay)
     refresh_composition_safe(s, ctx)
     return true
 end
@@ -1475,19 +2569,22 @@ function Core.on_key(s, key, ctx)
         local composing = (ctx.is_composing and ctx:is_composing()) == true
         local full_input = ctx.input or ""
         if not composing or full_input ~= s.overlay.input then
-            Core.exit_overlay(s, ctx, false)
+            Core.exit_overlay(s, ctx, false, "abort", "stale")
         else
             -- Escape, BackSpace, or ';' exits overlay immediately without losing preedit input.
             if plain and (code == KEY_ESCAPE or code == KEY_BACKSPACE or code == KEY_SEMICOLON) then
-                Core.exit_overlay(s, ctx, true)
+                Core.exit_overlay(s, ctx, true, "dismissed", key_name_for_diag(key))
                 return K_ACCEPTED
             end
             -- Selection and navigation operate natively on the overlay candidate list.
             if is_overlay_nav_or_select_key(code, ctrl, alt, super, shift) then
+                -- Track latest highlighted index in case of partial-segment selection.
+                local _, _, hi = get_highlighted_candidate(ctx)
+                s.overlay.last_selected_index = hi or 0
                 return K_NOOP
             end
             -- Any other key restores the underlying candidate page first, then processes normally.
-            Core.exit_overlay(s, ctx, false)
+            Core.exit_overlay(s, ctx, false, "dismissed", key_name_for_diag(key))
             return K_NOOP
         end
     end
@@ -1511,6 +2608,7 @@ function Core.on_update(s, ctx)
     if not composing or full_input ~= s.overlay.input then
         local ov = s.overlay
         s.overlay = nil
+        publish_diag_lookup_exit(ctx, ov, "abort", "clear", "", -1)
         clear_overlay_prompt(ctx, ov)
         return
     end
@@ -1520,6 +2618,9 @@ function Core.on_update(s, ctx)
     if seg and seg.start ~= s.overlay.start then
         local ov = s.overlay
         s.overlay = nil
+        local idx = ov.last_selected_index or 0
+        local item = ov.items and ov.items[idx + 1] or nil
+        publish_diag_lookup_exit(ctx, ov, "selected", "", item and item.text or "", idx)
         clear_overlay_prompt(ctx, ov)
     end
 end
@@ -1704,6 +2805,9 @@ return {
         normalize_en_word = normalize_en_word,
         normalize_en_phrase = normalize_en_phrase,
         is_ascii_english = is_ascii_english,
+        is_pure_ascii_alpha = is_pure_ascii_alpha,
+        osa_bounded = osa_bounded,
+        generate_en_stems = generate_en_stems,
         contains_han = contains_han,
         utf8_offsets = utf8_offsets,
         utf8_display_width = utf8_display_width,

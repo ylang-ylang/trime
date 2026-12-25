@@ -43,6 +43,8 @@ local KEY_MOD_MAX = 0xffee
 
 local SESSION_PROPERTY = "diagnostic_logger.session_id"
 local RERANK_META_PROPERTY = "session_context_reranker.last_rerank"
+local DIAG_LOOKUP_PROPERTY = "diag_lookup"
+local DIAG_LOOKUP_EXIT_PROPERTY = "diag_lookup_exit"
 
 local sessions = setmetatable({}, { __mode = "v" })
 local session_serial = 0
@@ -254,6 +256,11 @@ local EVENT_KEY_ORDERS = {
     abort = {
         "ev", "ts", "engine", "schema", "py", "preedit_bs", "page_turns",
         "reason", "top_k", "keys", "keys_truncated",
+    },
+    lookup = {
+        "ev", "ts", "engine", "schema", "app", "py", "mode", "src",
+        "matched", "fb", "cnt", "tot", "ph", "mn", "out", "sel",
+        "rank", "exit_key",
     },
 }
 
@@ -501,6 +508,98 @@ local function candidate_type(cand)
     return t
 end
 
+-- Fast ASCII English candidate check (zero allocation, rejects CJK on byte #1).
+local function is_ascii_english_text(s)
+    if type(s) ~= "string" or s == "" then return false end
+    local letters = 0
+    for i = 1, #s do
+        local b = byte(s, i)
+        if b >= 0x80 then
+            return false
+        elseif (b >= 65 and b <= 90) or (b >= 97 and b <= 122) then
+            letters = letters + 1
+        elseif not (b == 32 or b == 39 or b == 45 or b == 46 or b == 95 or (b >= 48 and b <= 57)) then
+            return false
+        end
+    end
+    return letters >= 1
+end
+
+local function has_meaningful_comment(cmt)
+    if type(cmt) ~= "string" or cmt == "" or cmt == "~" then
+        return false
+    end
+    local trimmed = cmt:match("^%s*(.-)%s*$")
+    return trimmed ~= nil and trimmed ~= "" and trimmed ~= "~"
+end
+
+local function is_sensitive_context(ctx)
+    if not ctx then return false end
+    if ctx.get_option then
+        local ok, v = pcall(ctx.get_option, ctx, "password")
+        if ok and v == true then return true end
+    end
+    if ctx.get_property then
+        local ok, v = pcall(ctx.get_property, ctx, "password")
+        if ok and (v == "1" or v == "true") then return true end
+    end
+    return false
+end
+
+local function split_tabs(raw)
+    local out = {}
+    local n = 0
+    local pos = 1
+    local len = #raw
+    while true do
+        local t = raw:find("\t", pos, true)
+        n = n + 1
+        if t then
+            out[n] = raw:sub(pos, t - 1)
+            pos = t + 1
+        else
+            out[n] = raw:sub(pos, len)
+            break
+        end
+    end
+    return out
+end
+
+local function parse_diag_lookup(raw)
+    if type(raw) ~= "string" or raw == "" then return nil end
+    local f = split_tabs(raw)
+    if #f < 10 then return nil end
+    local seq = tonumber(f[1])
+    if not seq or seq <= 0 then return nil end
+    return {
+        seq = seq,
+        mode = f[2] or "miss",
+        src = f[3] or "",
+        matched = f[4] or "",
+        fb = f[5] or "none",
+        cnt = tonumber(f[6]) or 0,
+        tot = tonumber(f[7]) or 0,
+        ph = tonumber(f[8]) or 0,
+        mn = tonumber(f[9]) or 0,
+        py = f[10] or "",
+    }
+end
+
+local function parse_diag_lookup_exit(raw)
+    if type(raw) ~= "string" or raw == "" then return nil end
+    local f = split_tabs(raw)
+    if #f < 3 then return nil end
+    local seq = tonumber(f[1])
+    if not seq or seq <= 0 then return nil end
+    return {
+        seq = seq,
+        reason = f[2] or "dismissed",
+        exit_key = f[3] or "",
+        sel = f[4] or "",
+        rank = tonumber(f[5]) or -1,
+    }
+end
+
 local function parse_ctx_rerank(raw, py, commit_text)
     if type(raw) ~= "string" or raw == "" then return nil end
     local rr_py, action, from_s, to_s, eff_s, exact_s, morph_s, trans_s, rr_text =
@@ -619,6 +718,9 @@ function Core.new_state(cfg, opts)
         pending_retype_ts = nil,
         last_key_code = nil,
         last_key_repr = nil,
+        active_lookup = nil,
+        last_lookup_seq = 0,
+        last_lookup_exit_seq = 0,
     }
 end
 
@@ -842,8 +944,74 @@ function Core.on_key(s, key, ctx)
     end
 end
 
+local function flush_active_lookup(s, outcome, sel_text, sel_rank, exit_key)
+    if not s or not s.active_lookup then return false end
+    local lk = s.active_lookup
+    s.active_lookup = nil
+    local ev = {
+        ev = "lookup",
+        ts = s.clock_ms(),
+        engine = "rime",
+        schema = s.schema_id,
+        app = lk.app or "",
+        py = lk.py or "",
+        mode = lk.mode or "miss",
+        src = lk.src or "",
+        matched = lk.matched or "",
+        fb = lk.fb or "none",
+        cnt = lk.cnt or 0,
+        tot = lk.tot or 0,
+        ph = lk.ph or 0,
+        mn = lk.mn or 0,
+        out = outcome or "dismissed",
+        sel = sel_text or "",
+        rank = (sel_rank ~= nil) and sel_rank or -1,
+        exit_key = exit_key or "",
+    }
+    return emit(s, ev)
+end
+
+function Core.sync_lookup_state(s, ctx)
+    if not s or not s.cfg.enabled or not ctx or not ctx.get_property then return end
+    if is_sensitive_context(ctx) then
+        s.active_lookup = nil
+        return
+    end
+
+    local ok_lk, raw_lk = pcall(ctx.get_property, ctx, DIAG_LOOKUP_PROPERTY)
+    if ok_lk and type(raw_lk) == "string" and raw_lk ~= "" then
+        local parsed = parse_diag_lookup(raw_lk)
+        if parsed and parsed.seq > (s.last_lookup_seq or 0) then
+            if s.active_lookup then
+                flush_active_lookup(s, "replaced", "", -1, "reopen")
+            end
+            s.last_lookup_seq = parsed.seq
+            local app_name = ""
+            local ok_app, av = pcall(ctx.get_property, ctx, "app")
+            if ok_app and type(av) == "string" then
+                app_name = av
+            end
+            parsed.app = app_name
+            s.active_lookup = parsed
+        end
+    end
+
+    local ok_ex, raw_ex = pcall(ctx.get_property, ctx, DIAG_LOOKUP_EXIT_PROPERTY)
+    if ok_ex and type(raw_ex) == "string" and raw_ex ~= "" then
+        local ex = parse_diag_lookup_exit(raw_ex)
+        if ex and ex.seq > (s.last_lookup_exit_seq or 0) then
+            s.last_lookup_exit_seq = ex.seq
+            if s.active_lookup and s.active_lookup.seq == ex.seq then
+                flush_active_lookup(s, ex.reason, ex.sel, ex.rank, ex.exit_key)
+            end
+        end
+    end
+end
+
 function Core.on_filter_top_k(s, py, sampled, ctx)
     if not s or not s.cfg.enabled then return end
+    if is_sensitive_context(ctx) then return end
+    Core.sync_lookup_state(s, ctx)
     if not py or py == "" then return end
     local now = s.clock_ms()
     local comp = ensure_comp(s, now)
@@ -866,6 +1034,13 @@ end
 
 function Core.on_update(s, ctx)
     if not s or not s.cfg.enabled or not ctx then return end
+    if is_sensitive_context(ctx) then
+        s.active_lookup = nil
+        s.comp = nil
+        return
+    end
+    Core.sync_lookup_state(s, ctx)
+
     local composing = (ctx.is_composing and ctx:is_composing()) == true
     local cur_input = ctx.input or ""
 
@@ -886,6 +1061,10 @@ function Core.on_update(s, ctx)
         s.comp_committed = false
         s.comp = nil
         return
+    end
+
+    if s.active_lookup then
+        flush_active_lookup(s, "abort", "", -1, s.last_key_repr or "clear")
     end
 
     if s.comp then
@@ -914,8 +1093,19 @@ end
 
 function Core.on_commit(s, ctx)
     if not s or not s.cfg.enabled or not ctx then return end
+    if is_sensitive_context(ctx) then
+        s.active_lookup = nil
+        s.comp = nil
+        s.comp_committed = true
+        return
+    end
+    Core.sync_lookup_state(s, ctx)
+
     local ok_t, text = pcall(ctx.get_commit_text, ctx)
     if not ok_t or type(text) ~= "string" or text == "" then
+        if s.active_lookup then
+            flush_active_lookup(s, "abort", "", -1, "empty_commit")
+        end
         s.comp = nil
         s.comp_committed = true
         return
@@ -929,7 +1119,7 @@ function Core.on_commit(s, ctx)
     end
 
     -- Skip raw ASCII-mode commits that did not originate from an active Rime composition
-    if ascii_mode and py == "" and not s.comp then
+    if ascii_mode and py == "" and not s.comp and not s.active_lookup then
         return
     end
 
@@ -955,6 +1145,11 @@ function Core.on_commit(s, ctx)
         else
             ctype = (rank >= 0) and "phrase" or "raw"
         end
+    end
+
+    -- Emit lookup event BEFORE normal commit if this commit selected from an active ';' overlay.
+    if s.active_lookup then
+        flush_active_lookup(s, "selected", text, rank, "")
     end
 
     local top_k = nil
@@ -1034,6 +1229,9 @@ end
 
 function Core.on_fini(s)
     if not s or not s.cfg.enabled then return end
+    if s.active_lookup then
+        flush_active_lookup(s, "abort", "", -1, "fini")
+    end
     if s.post_bs then
         Core.flush_post_bs(s, "fini", false, s.clock_ms())
     end
@@ -1158,12 +1356,22 @@ function F.func(input, env)
                 -- after page_size still preserves all yielded candidates up to top_k.
                 pcall(Core.on_filter_top_k, s, py, sampled, ctx)
             end
-            sampled[count] = {
-                t = cand.text or "",
+            local text = cand.text or ""
+            local item = {
+                t = text,
                 ty = candidate_type(cand),
             }
+            if is_ascii_english_text(text) then
+                item.c = has_meaningful_comment(cand.comment) and 1 or 0
+            end
+            sampled[count] = item
         end
         yield(cand)
+    end
+
+    -- Clear stale top_k explicitly when input yields 0 candidates (prevents ghost candidates like onbo->onboard persisting on onboot).
+    if count == 0 and py ~= "" then
+        pcall(Core.on_filter_top_k, s, py, as_json_array({}), ctx)
     end
 end
 

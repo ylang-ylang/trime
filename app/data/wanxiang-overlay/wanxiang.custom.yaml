@@ -97,10 +97,10 @@ patch:
     debug_comment: false
   semicolon_translator:
     enabled: true
-    zh_en_max_candidates: 5
+    zh_en_max_candidates: 14
     zh_en_comment_max_meanings: 1
     zh_en_comment_max_cols: 24
-    en_expand_max_candidates: 10
+    en_expand_max_candidates: 14
     en_phonetic_enabled: true
     en_comment_enabled: true
     en_comment_max_meanings: 1
