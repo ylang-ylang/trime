@@ -694,6 +694,24 @@ local function strip_cr(line)
     return line
 end
 
+-- Strict raw UTF-8 byte-order comparison (< 0 if a < b, 0 if a == b, > 0 if a > b).
+-- Immune to LC_COLLATE / strcoll(): Lua 5.3/5.4/5.5 string '<' follows host locale
+-- (e.g. en_US.UTF-8 in fcitx5), which ignores spaces/hyphens and breaks binary search
+-- over byte-sorted TSV indices (~32% miss rate on en_full.tsv).
+local function byte_cmp(a, b)
+    if a == b then return 0 end
+    local la, lb = #a, #b
+    local lim = (la < lb) and la or lb
+    for i = 1, lim do
+        local ba = byte(a, i)
+        local bb = byte(b, i)
+        if ba ~= bb then
+            return ba - bb
+        end
+    end
+    return la - lb
+end
+
 function BinarySearchDict.open(path, opts)
     if not path or path == "" then return nil end
     local fh = io.open(path, "rb")
@@ -768,10 +786,11 @@ function BinarySearchDict.get(bd, key)
                 line = strip_cr(line)
                 local tab = find(line, "\t", 1, true)
                 local line_key = tab and sub(line, 1, tab - 1) or line
-                if line_key == key then
+                local cmp = byte_cmp(line_key, key)
+                if cmp == 0 then
                     found = tab and sub(line, tab + 1) or ""
                     break
-                elseif line_key < key then
+                elseif cmp < 0 then
                     lo = next_pos
                 else
                     hi = mid
@@ -825,7 +844,7 @@ function BinarySearchDict.scan_prefix(bd, prefix, max_results, filter_fn)
                 line = strip_cr(line)
                 local tab = find(line, "\t", 1, true)
                 local line_key = tab and sub(line, 1, tab - 1) or line
-                if line_key < prefix then
+                if byte_cmp(line_key, prefix) < 0 then
                     lo = next_pos
                 else
                     hi = mid
@@ -1792,6 +1811,66 @@ local function brief_gloss_text(entry, max_cols)
     return formatted
 end
 
+-- Reject obscure abbreviations / bare proper-noun place-name entries with no phonetic
+-- (e.g. ECDICT "fule -> n. 富乐（地名）") from bogus decompounding or disk fuzzy hits.
+local function is_obscure_entry(entry)
+    if not entry or not entry.meanings or #entry.meanings == 0 then
+        return true
+    end
+    local m1 = entry.meanings[1]
+    local lbl = m1.label or ""
+    local tr = m1.translation or ""
+    if lbl == "abbr." or lbl == "人名." or lbl == "地名." then
+        return true
+    end
+    if not entry.phonetic or entry.phonetic == "" then
+        if find(tr, "人名", 1, true) or find(tr, "地名", 1, true) or find(tr, "姓氏", 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+-- Extract the first clean bare gloss term (without POS prefix) for compact tagged comments.
+local function first_bare_gloss(entry)
+    if not entry or not entry.meanings or #entry.meanings == 0 then
+        return ""
+    end
+    local tr = trim(entry.meanings[1].translation or "")
+    if tr == "" then return "" end
+    local slash = find(tr, "/", 1, true)
+    if slash then
+        tr = trim(sub(tr, 1, slash - 1))
+    end
+    local stripped = trim(gsub(tr, "[（%(].-$", ""))
+    if stripped ~= "" then
+        tr = stripped
+    end
+    return tr
+end
+
+-- Format a compact tagged fallback comment like "(pre+boot·启动)" or "(state+full)"
+-- without ever chopping the English tag itself into "(xxxxxxx…)" or emitting 1-char stubs.
+local function format_tagged_comment(tag, entry, max_cols, gloss_cmt_fn, fallback_tag)
+    local inner_budget = (max_cols and max_cols > 0) and (max_cols - 2) or 18
+    local tag_w = utf8_display_width(tag)
+    if tag_w > inner_budget then
+        local g = gloss_cmt_fn and gloss_cmt_fn(entry) or ""
+        if g ~= "" then
+            return g
+        end
+        return fallback_tag or ""
+    end
+    local avail = inner_budget - tag_w - 1 -- 1 col for '·'
+    if avail >= 4 then
+        local bg = first_bare_gloss(entry)
+        if bg ~= "" and utf8_display_width(bg) <= avail then
+            return "(" .. tag .. "·" .. bg .. ")"
+        end
+    end
+    return "(" .. tag .. ")"
+end
+
 ------------------------------------------------------------
 -- Generic English Fallback Algorithms (Zero Hardcoding, <4 MB Lazy RAM, <5ms)
 ------------------------------------------------------------
@@ -1893,6 +1972,49 @@ local function find_fuzzy_en_candidates(s, raw_word, max_results, exclude_set)
         end
     end
 
+    -- A5. Bounded O(L) disk-dict OSA=1 supplement for valid technical/general words in
+    --     773k en_full.tsv that are outside the 64k RAM en_fuzzy_vocab (e.g. stateful).
+    --     At most (2L - 1 + 25) <= 64 binary searches (<0.8ms), zero extra RAM.
+    if fz_map and et_dict and et_dict.is_bsd and lw >= 5 and lw <= 20 then
+        local function add_disk_hit(cand, dist_score)
+            if seen[cand] or #cand < 5 then return end
+            local entry = Dicts.lookup_en_trans(et_dict, cand)
+            if not entry or is_obscure_entry(entry) then return end
+            local has_ph = (entry.phonetic and entry.phonetic ~= "")
+            local has_ee = (ee_dict ~= nil and Dicts.has_en_expand(ee_dict, cand))
+            if not has_ph and not has_ee then return end
+            seen[cand] = true
+            local same_first = (byte(cand, 1) == b1_w) and 0 or 1
+            hit_count = hit_count + 1
+            hits[hit_count] = {
+                word = cand,
+                dist = dist_score,
+                freq_tier = 4, -- strictly below core/common/medium RAM tiers 1-3
+                same_first = same_first,
+                len_diff = abs(#cand - lw),
+            }
+        end
+
+        -- Deletions (L probes, e.g. statefule -> stateful, statefull -> stateful)
+        for i = 1, lw do
+            add_disk_hit(sub(w, 1, i - 1) .. sub(w, i + 1), 1.0)
+        end
+        -- Adjacent transpositions (L-1 probes, e.g. stateflu -> stateful)
+        for i = 1, lw - 1 do
+            if byte(w, i) ~= byte(w, i + 1) then
+                add_disk_hit(sub(w, 1, i - 1) .. sub(w, i + 1, i + 1) .. sub(w, i, i) .. sub(w, i + 2), 1.0)
+            end
+        end
+        -- Trailing 1-char substitution (25 probes, e.g. statefuk -> stateful)
+        local pfx_last = sub(w, 1, lw - 1)
+        local orig_last = byte(w, lw)
+        for c = 97, 122 do
+            if c ~= orig_last then
+                add_disk_hit(pfx_last .. char(c), 1.0)
+            end
+        end
+    end
+
     -- Stage B: O(1) hash probes for OSA=2 & 2-char prefix completion
     -- ONLY when Stage A found 0 hits (~1-2 ms).
     if hit_count == 0 and lw >= 4 then
@@ -1971,7 +2093,7 @@ local function find_fuzzy_en_candidates(s, raw_word, max_results, exclude_set)
         if a.freq_tier ~= b.freq_tier then return a.freq_tier < b.freq_tier end
         if a.same_first ~= b.same_first then return a.same_first < b.same_first end
         if a.len_diff ~= b.len_diff then return a.len_diff < b.len_diff end
-        return a.word < b.word
+        return byte_cmp(a.word, b.word) < 0
     end)
 
     local enrich_n = min(hit_count, (lim * 2 > 16) and (lim * 2) or 16)
@@ -2001,7 +2123,7 @@ local function find_fuzzy_en_candidates(s, raw_word, max_results, exclude_set)
         if a.common_score ~= b.common_score then return a.common_score > b.common_score end
         if a.same_first ~= b.same_first then return a.same_first < b.same_first end
         if a.len_diff ~= b.len_diff then return a.len_diff < b.len_diff end
-        return a.word < b.word
+        return byte_cmp(a.word, b.word) < 0
     end)
 
     if enrich_n > lim then
@@ -2198,14 +2320,30 @@ local function try_decompound_en(s, ee_dict, word)
     local et_dict = get_dict(s, "en_trans")
     local ec_dict = (not (et_dict and et_dict.is_bsd)) and get_dict(s, "en_ec") or nil
     local ec_map = ec_dict and ec_dict.map or nil
+    local fz_dict = get_dict(s, "en_fuzzy")
+    local fz_map = fz_dict and fz_dict.map or nil
 
     local function is_substantive_piece(piece, entry, in_ee)
+        if entry and is_obscure_entry(entry) then
+            return false
+        end
         if #piece >= 4 then
+            if fz_map then
+                -- Production 773k ECDICT mode: require either membership in frequency-verified
+                -- en_fuzzy_vocab or an entry with explicit phonetic & non-obscure gloss.
+                -- Prevents bogus splits on obscure place names/surnames (e.g. state+fule).
+                if fz_map[piece] ~= nil then
+                    return true
+                end
+                if entry and entry.phonetic and entry.phonetic ~= "" then
+                    return true
+                end
+                return false
+            end
             if in_ee then return true end
             if entry and entry.phonetic and entry.phonetic ~= "" then return true end
             if entry and entry.meanings and #entry.meanings > 0 then
-                local lbl = entry.meanings[1].label or ""
-                if lbl ~= "abbr." then return true end
+                return true
             end
             return false
         end
@@ -2213,8 +2351,7 @@ local function try_decompound_en(s, ee_dict, word)
         -- with phonetic + non-abbreviation meaning or morphological expansion.
         if in_ee then return true end
         if entry and entry.phonetic and entry.phonetic ~= "" and entry.meanings and #entry.meanings > 0 then
-            local lbl = entry.meanings[1].label or ""
-            if lbl ~= "abbr." then return true end
+            return true
         end
         return false
     end
@@ -2921,9 +3058,8 @@ function Core.build_normal_zero_cand_fallback(s, raw_input)
     local norm_hit = try_normalize_en_variant(s, ee_dict, raw_input)
         or try_stem_en_variant(s, ee_dict, raw_input)
     if norm_hit then
-        local g = brief_gloss_text(norm_hit.trans, max_cols - 2)
         if norm_hit.is_stem then
-            local c1 = (g ~= "") and ("(" .. norm_hit.variant .. "·" .. g .. ")") or ("(词干:" .. norm_hit.variant .. ")")
+            local c1 = format_tagged_comment(norm_hit.variant, norm_hit.trans, max_cols, gloss_cmt, "(词干)")
             push(raw_input, c1, "en_fallback_norm")
             push(norm_hit.variant, gloss_cmt(norm_hit.trans), "en_fallback_norm")
         else
@@ -2936,10 +3072,21 @@ function Core.build_normal_zero_cand_fallback(s, raw_input)
     -- 3. Generic two-word / productive-prefix decompounding (e.g. preboot -> pre+boot)
     local dec = try_decompound_en(s, ee_dict, raw_input)
     if dec then
-        local rg = brief_gloss_text(dec.r_entry, 10)
-        local c1 = (rg ~= "")
-            and ("(" .. dec.left .. "+" .. dec.right .. "·" .. rg .. ")")
-            or ("(拆:" .. dec.left .. "+" .. dec.right .. ")")
+        local c1 = format_tagged_comment(dec.left .. "+" .. dec.right, dec.r_entry, max_cols, gloss_cmt, "(拆词)")
+        -- For non-prefix word+word splits (e.g. statefull -> state+full), prefer a high-confidence
+        -- 1-edit same-first-letter typo correction (stateful) at #1 so Space fixes the typo,
+        -- while keeping the user's raw string cleanly at #2!
+        if not dec.l_is_prefix then
+            local fz = find_fuzzy_en_candidates(s, raw_input, 2, nil)
+            if fz and fz[1] and fz[1].dist <= 1.0 and fz[1].same_first == 0 then
+                push(fz[1].word, gloss_cmt(fz[1].entry), "en_fallback_fuzzy")
+                push(raw_input, c1, "en_fallback_decomp")
+                if #items < max_n then
+                    push(dec.right, gloss_cmt(dec.r_entry), "en_fallback_decomp")
+                end
+                return items
+            end
+        end
         push(raw_input, c1, "en_fallback_decomp")
         push(dec.right, gloss_cmt(dec.r_entry), "en_fallback_decomp")
         if #items < max_n then
@@ -3478,5 +3625,8 @@ return {
         utf8_offsets = utf8_offsets,
         utf8_display_width = utf8_display_width,
         truncate_utf8_cols = truncate_utf8_cols,
+        byte_cmp = byte_cmp,
+        is_obscure_entry = is_obscure_entry,
+        format_tagged_comment = format_tagged_comment,
     },
 }
