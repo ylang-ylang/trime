@@ -474,6 +474,8 @@ keystore.properties
 app/src/main/assets/checksums.json
 app/src/main/assets/shared/opencc
 app/data/wanxiang-opencc/
+app/data/wanxiang-overlay/dicts/*.tsv
+app/data/wanxiang-overlay/dicts/*.txt
 .cache/
 
 # boost

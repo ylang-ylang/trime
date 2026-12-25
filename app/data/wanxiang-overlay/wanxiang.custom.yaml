@@ -16,6 +16,9 @@ patch:
   translator/disable_user_dict_for_patterns:
     - "^[a-z]{1,2}$"
 
+  # 挂载扩容后的原生英文补全主库（上游 dicts/en.dict.yaml 原样不动，通过 wanxiang_english_ylang 叠加 dicts/en_ext_ylang）
+  wanxiang_english/dictionary: wanxiang_english_ylang
+
   # 限制常规英文补全候选上限为 3（对齐原 fcitx5-chinese-addons 的 FuzzyEnglishMaxCandidates=3），
   # 避免输入 computer/close/application 等英文词时吐出 5 个长补全词撑爆横向候选条
   wanxiang_english/max_candidates: 3
@@ -107,6 +110,9 @@ patch:
     en_comment_max_cols: 20
     en_comment_max_candidates: 2
     en_comment_total_max_cols: 32
+    en_zero_cand_fallback: true
+    en_zero_cand_fallback_min_len: 4
+    en_zero_cand_fallback_max: 3
   diagnostic_log:
     enabled: true
     max_bytes: 10485760

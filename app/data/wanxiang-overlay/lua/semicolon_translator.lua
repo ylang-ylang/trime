@@ -56,18 +56,21 @@ local session_serial = 0
 local lookup_serial = 0
 
 -- Module-level shared dictionary caches (loaded lazily, at most once per process per path).
+-- Disk-backed sorted TSV indices keep open file handles + tiny 512-entry 2-gen LRU caches (<0.2 MB RAM).
 local dict_cache = {
     zh_en = {},
     en_trans = {},
     en_ec = {},
     en_expand = {},
+    en_fuzzy = {},
 }
 
 local DICT_FILES = {
-    zh_en = "chinese-english.dict",
-    en_trans = "english-translation.dict",
-    en_ec = "english_chinese.txt",
-    en_expand = "english-expansion.dict",
+    zh_en = { "zh_en_full.tsv", "chinese-english.dict" },
+    en_trans = { "en_full.tsv", "english-translation.dict" },
+    en_ec = { "english_chinese.txt" },
+    en_expand = { "en_expand_full.tsv", "english-expansion.dict" },
+    en_fuzzy = { "en_fuzzy_vocab.txt" },
 }
 
 -- Productive English prefixes & short prepositions allowed for generic decompounding.
@@ -148,6 +151,9 @@ local DEFAULTS = {
     en_comment_max_candidates = 2,
     en_comment_total_max_cols = 32,
     en_comment_min_len = 2,
+    en_zero_cand_fallback = true,
+    en_zero_cand_fallback_min_len = 4,
+    en_zero_cand_fallback_max = 3,
 }
 
 ------------------------------------------------------------
@@ -529,58 +535,63 @@ local function get_rime_dirs(opts)
     return strip_trailing_sep(user_dir), strip_trailing_sep(shared_dir)
 end
 
-local function resolve_dict_path(filename, cfg, opts)
+local function resolve_dict_path(filenames, cfg, opts)
+    local list = type(filenames) == "table" and filenames or { filenames }
     local user_dir, shared_dir = get_rime_dirs(opts)
-    local candidates = {}
-    local n = 0
-    local function add(p)
-        if p and p ~= "" then
-            n = n + 1
-            candidates[n] = p
-        end
-    end
-
     local custom_dir = cfg and trim(cfg.dict_dir or "") or ""
-    if custom_dir ~= "" then
-        local clean = strip_trailing_sep(custom_dir)
-        if is_absolute_path(clean) then
-            add(clean .. "/" .. filename)
-            if filename == DICT_FILES.en_ec then
-                add(clean .. "/../lua/data/" .. filename)
-                add(clean .. "/lua/data/" .. filename)
+
+    for f_idx = 1, #list do
+        local filename = list[f_idx]
+        local candidates = {}
+        local n = 0
+        local function add(p)
+            if p and p ~= "" then
+                n = n + 1
+                candidates[n] = p
             end
-        elseif user_dir then
-            add(user_dir .. "/" .. clean .. "/" .. filename)
         end
-    end
 
-    if filename == DICT_FILES.en_ec then
-        if user_dir then
-            add(user_dir .. "/lua/data/" .. filename)
-            add(user_dir .. "/data/" .. filename)
-            add(user_dir .. "/dicts/" .. filename)
-            add(user_dir .. "/" .. filename)
+        if custom_dir ~= "" then
+            local clean = strip_trailing_sep(custom_dir)
+            if is_absolute_path(clean) then
+                add(clean .. "/" .. filename)
+                if filename == "english_chinese.txt" then
+                    add(clean .. "/../lua/data/" .. filename)
+                    add(clean .. "/lua/data/" .. filename)
+                end
+            elseif user_dir then
+                add(user_dir .. "/" .. clean .. "/" .. filename)
+            end
         end
-        if shared_dir and shared_dir ~= user_dir then
-            add(shared_dir .. "/lua/data/" .. filename)
-            add(shared_dir .. "/dicts/" .. filename)
-            add(shared_dir .. "/" .. filename)
-        end
-    else
-        if user_dir then
-            add(user_dir .. "/dicts/" .. filename)
-            add(user_dir .. "/opencc/" .. filename)
-            add(user_dir .. "/" .. filename)
-        end
-        if shared_dir and shared_dir ~= user_dir then
-            add(shared_dir .. "/dicts/" .. filename)
-            add(shared_dir .. "/" .. filename)
-        end
-    end
 
-    for i = 1, n do
-        if file_readable(candidates[i]) then
-            return candidates[i]
+        if filename == "english_chinese.txt" then
+            if user_dir then
+                add(user_dir .. "/lua/data/" .. filename)
+                add(user_dir .. "/data/" .. filename)
+                add(user_dir .. "/dicts/" .. filename)
+                add(user_dir .. "/" .. filename)
+            end
+            if shared_dir and shared_dir ~= user_dir then
+                add(shared_dir .. "/lua/data/" .. filename)
+                add(shared_dir .. "/dicts/" .. filename)
+                add(shared_dir .. "/" .. filename)
+            end
+        else
+            if user_dir then
+                add(user_dir .. "/dicts/" .. filename)
+                add(user_dir .. "/opencc/" .. filename)
+                add(user_dir .. "/" .. filename)
+            end
+            if shared_dir and shared_dir ~= user_dir then
+                add(shared_dir .. "/dicts/" .. filename)
+                add(shared_dir .. "/" .. filename)
+            end
+        end
+
+        for i = 1, n do
+            if file_readable(candidates[i]) then
+                return candidates[i]
+            end
         end
     end
     return nil
@@ -640,7 +651,213 @@ local function load_config(config)
     cfg.en_comment_max_candidates = read_int(config, "semicolon_translator/en_comment_max_candidates", DEFAULTS.en_comment_max_candidates, 0, 20)
     cfg.en_comment_total_max_cols = read_int(config, "semicolon_translator/en_comment_total_max_cols", DEFAULTS.en_comment_total_max_cols, 0, 400)
     cfg.en_comment_min_len = read_int(config, "semicolon_translator/en_comment_min_len", DEFAULTS.en_comment_min_len, 1, 10)
+    cfg.en_zero_cand_fallback = read_bool(config, "semicolon_translator/en_zero_cand_fallback", DEFAULTS.en_zero_cand_fallback)
+    cfg.en_zero_cand_fallback_min_len = read_int(config, "semicolon_translator/en_zero_cand_fallback_min_len", DEFAULTS.en_zero_cand_fallback_min_len, 3, 10)
+    cfg.en_zero_cand_fallback_max = read_int(config, "semicolon_translator/en_zero_cand_fallback_max", DEFAULTS.en_zero_cand_fallback_max, 1, 5)
     return cfg
+end
+
+------------------------------------------------------------
+-- Pure-Lua On-Disk Sorted TSV Binary Search Index (0 Big-Table RAM!)
+-- Compatible with Lua 5.3/5.4/5.5 (fcitx5-rime) and LuaJIT 2.1 (Android Trime).
+-- Invariant: keys are unique and strictly sorted in raw UTF-8 byte order (key\tvalue\n).
+------------------------------------------------------------
+local BinarySearchDict = {}
+
+local function bsd_cache_get(bd, key)
+    local v = bd.cache_cur[key]
+    if v ~= nil then return v end
+    v = bd.cache_prev[key]
+    if v ~= nil then
+        bd.cache_cur[key] = v
+        bd.cache_cur_n = bd.cache_cur_n + 1
+        return v
+    end
+    return nil
+end
+
+local function bsd_cache_put(bd, key, val)
+    if bd.cache_cur_n >= bd.cache_half then
+        bd.cache_prev = bd.cache_cur
+        bd.cache_cur = {}
+        bd.cache_cur_n = 0
+    end
+    bd.cache_cur[key] = val
+    bd.cache_cur_n = bd.cache_cur_n + 1
+end
+
+local function strip_cr(line)
+    local n = #line
+    if n > 0 and byte(line, n) == 13 then
+        return sub(line, 1, n - 1)
+    end
+    return line
+end
+
+function BinarySearchDict.open(path, opts)
+    if not path or path == "" then return nil end
+    local fh = io.open(path, "rb")
+    if not fh then return nil end
+    local size = fh:seek("end") or 0
+    if size <= 0 then
+        fh:close()
+        return nil
+    end
+    local half = (opts and opts.lru_half) or 256
+    return {
+        is_bsd = true,
+        path = path,
+        fh = fh,
+        size = size,
+        cache_cur = {},
+        cache_prev = {},
+        cache_cur_n = 0,
+        cache_half = half,
+    }
+end
+
+function BinarySearchDict.close(bd)
+    if bd and bd.fh then
+        pcall(bd.fh.close, bd.fh)
+        bd.fh = nil
+    end
+end
+
+-- Exact UTF-8 byte-order binary search.
+-- Returns payload string after first '\t', or nil if key is absent.
+function BinarySearchDict.get(bd, key)
+    if not bd or not bd.fh or type(key) ~= "string" or key == "" then
+        return nil
+    end
+    local cached = bsd_cache_get(bd, key)
+    if cached ~= nil then
+        return cached or nil
+    end
+
+    local fh = bd.fh
+    local lo = 0
+    local hi = bd.size
+    local found = nil
+
+    while lo < hi do
+        local mid = floor((lo + hi) / 2)
+        local line_start = mid
+        if mid > lo then
+            -- Seek to mid - 1 and read through '\n' so line_start is ALWAYS
+            -- the exact first line start >= mid (handles byte mid-1 == '\n' cleanly).
+            fh:seek("set", mid - 1)
+            local partial = fh:read("*l")
+            if partial == nil then
+                hi = mid
+                line_start = hi
+            else
+                line_start = fh:seek()
+            end
+        else
+            fh:seek("set", lo)
+        end
+
+        if line_start >= hi then
+            hi = mid
+        else
+            local line = fh:read("*l")
+            if not line then
+                hi = mid
+            else
+                local next_pos = fh:seek()
+                line = strip_cr(line)
+                local tab = find(line, "\t", 1, true)
+                local line_key = tab and sub(line, 1, tab - 1) or line
+                if line_key == key then
+                    found = tab and sub(line, tab + 1) or ""
+                    break
+                elseif line_key < key then
+                    lo = next_pos
+                else
+                    hi = mid
+                end
+            end
+        end
+    end
+
+    bsd_cache_put(bd, key, found or false)
+    return found
+end
+
+-- Lower-bound prefix scan: returns array of { key = k, payload = p } for lines
+-- whose key starts with prefix (up to max_scan lines / max_results matching predicate).
+function BinarySearchDict.scan_prefix(bd, prefix, max_results, filter_fn)
+    if not bd or not bd.fh or type(prefix) ~= "string" or prefix == "" then
+        return nil
+    end
+    local lim = max_results or 14
+    if lim <= 0 then return nil end
+
+    local fh = bd.fh
+    local lo = 0
+    local hi = bd.size
+
+    -- Find first line_start whose line_key >= prefix
+    while lo < hi do
+        local mid = floor((lo + hi) / 2)
+        local line_start = mid
+        if mid > lo then
+            fh:seek("set", mid - 1)
+            local partial = fh:read("*l")
+            if partial == nil then
+                hi = mid
+                line_start = hi
+            else
+                line_start = fh:seek()
+            end
+        else
+            fh:seek("set", lo)
+        end
+
+        if line_start >= hi then
+            hi = mid
+        else
+            local line = fh:read("*l")
+            if not line then
+                hi = mid
+            else
+                local next_pos = fh:seek()
+                line = strip_cr(line)
+                local tab = find(line, "\t", 1, true)
+                local line_key = tab and sub(line, 1, tab - 1) or line
+                if line_key < prefix then
+                    lo = next_pos
+                else
+                    hi = mid
+                end
+            end
+        end
+    end
+
+    if lo >= bd.size then return nil end
+    fh:seek("set", lo)
+    local plen = #prefix
+    local out = {}
+    local n = 0
+    local scanned = 0
+    while scanned < 256 do
+        local line = fh:read("*l")
+        if not line then break end
+        scanned = scanned + 1
+        line = strip_cr(line)
+        local tab = find(line, "\t", 1, true)
+        local line_key = tab and sub(line, 1, tab - 1) or line
+        if sub(line_key, 1, plen) ~= prefix then
+            break
+        end
+        local payload = tab and sub(line, tab + 1) or ""
+        if not filter_fn or filter_fn(line_key, payload) then
+            n = n + 1
+            out[n] = { key = line_key, payload = payload }
+            if n >= lim then break end
+        end
+    end
+    return n > 0 and out or nil
 end
 
 ------------------------------------------------------------
@@ -648,16 +865,35 @@ end
 ------------------------------------------------------------
 local Dicts = {}
 
+local function close_cache_bucket(bucket)
+    for _, v in pairs(bucket) do
+        if type(v) == "table" and v.is_bsd then
+            BinarySearchDict.close(v)
+        end
+    end
+end
+
 function Dicts.clear_cache()
+    close_cache_bucket(dict_cache.zh_en)
+    close_cache_bucket(dict_cache.en_trans)
+    close_cache_bucket(dict_cache.en_expand)
     dict_cache.zh_en = {}
     dict_cache.en_trans = {}
     dict_cache.en_ec = {}
     dict_cache.en_expand = {}
+    dict_cache.en_fuzzy = {}
 end
 
--- Load chinese-english.dict: chinese<TAB>english
+local function is_tsv_path(path)
+    return type(path) == "string" and sub(path, -4) == ".tsv"
+end
+
+-- Load zh_en_full.tsv (disk binary search, 0 RAM) or legacy chinese-english.dict (in-memory).
 function Dicts.load_zh_en(path)
     if not path then return nil end
+    if is_tsv_path(path) then
+        return BinarySearchDict.open(path, { lru_half = 256 })
+    end
     local f = io.open(path, "r")
     if not f then return nil end
     local content = f:read("*a")
@@ -708,9 +944,31 @@ end
 
 -- Exact lookup returning deduplicated array of English candidates (in file order), or nil.
 function Dicts.lookup_zh_en_exact(dict, chinese)
-    if not dict or not dict.map or not chinese or chinese == "" then
+    if not dict or not chinese or chinese == "" then
         return nil
     end
+    if dict.is_bsd then
+        local payload = BinarySearchDict.get(dict, chinese)
+        if not payload or payload == "" then return nil end
+        local res = {}
+        local seen = {}
+        local n = 0
+        local pos = 1
+        local len = #payload
+        while pos <= len do
+            local tab = find(payload, "\t", pos, true)
+            local item = tab and sub(payload, pos, tab - 1) or sub(payload, pos)
+            if item ~= "" and not seen[item] then
+                seen[item] = true
+                n = n + 1
+                res[n] = item
+            end
+            if not tab then break end
+            pos = tab + 1
+        end
+        return n > 0 and res or nil
+    end
+    if not dict.map then return nil end
     local raw = dict.map[chinese]
     if not raw then return nil end
     if not find(raw, "\n", 1, true) then
@@ -805,9 +1063,17 @@ function Dicts.lookup_zh_en_best(dict, chinese)
     return nil
 end
 
--- Load english-translation.dict: english<TAB>label<TAB>meanings[<TAB>phonetic] (or legacy 2-col)
+-- Load en_full.tsv (disk binary search, 0 RAM) or legacy english-translation.dict (in-memory).
+-- TSV payload format: phonetic<TAB>label1<TAB>trans1[<TAB>label2<TAB>trans2...]
 function Dicts.load_en_trans(path)
     if not path then return nil end
+    if is_tsv_path(path) then
+        local bd = BinarySearchDict.open(path, { lru_half = 256 })
+        if not bd then return nil end
+        bd.parsed = {}
+        bd.parsed_count = 0
+        return bd
+    end
     local f = io.open(path, "r")
     if not f then return nil end
     local content = f:read("*a")
@@ -851,6 +1117,48 @@ function Dicts.load_en_trans(path)
         parsed_count = 0,
         size = entries,
         path = path,
+    }
+end
+
+local function parse_en_trans_tsv_payload(payload)
+    if not payload or payload == "" then return nil end
+    local cols = {}
+    local n = 0
+    local pos = 1
+    local len = #payload
+    while true do
+        local tab = find(payload, "\t", pos, true)
+        n = n + 1
+        if tab then
+            cols[n] = sub(payload, pos, tab - 1)
+            pos = tab + 1
+        else
+            cols[n] = sub(payload, pos)
+            break
+        end
+    end
+    local phonetic = trim(cols[1] or "")
+    local meanings = {}
+    local mcount = 0
+    local i = 2
+    while i <= n do
+        local lbl = trim(cols[i] or "")
+        local tr = trim(cols[i + 1] or "")
+        if tr ~= "" then
+            mcount = mcount + 1
+            meanings[mcount] = {
+                label = lbl,
+                translation = tr,
+            }
+        end
+        i = i + 2
+    end
+    if mcount == 0 and phonetic == "" then
+        return nil
+    end
+    return {
+        meanings = meanings,
+        phonetic = phonetic,
     }
 end
 
@@ -913,8 +1221,18 @@ local function parse_en_trans_raw(raw)
     }
 end
 
+function Dicts.has_en_trans(dict, word)
+    if not dict or not word or word == "" then return false end
+    local key = normalize_en_word(word)
+    if key == "" then return false end
+    if dict.is_bsd then
+        return BinarySearchDict.get(dict, key) ~= nil
+    end
+    return dict.map ~= nil and dict.map[key] ~= nil
+end
+
 function Dicts.lookup_en_trans(dict, word)
-    if not dict or not dict.map or not word or word == "" then
+    if not dict or not word or word == "" then
         return nil
     end
     local key = normalize_en_word(word)
@@ -925,12 +1243,18 @@ function Dicts.lookup_en_trans(dict, word)
         return cached or nil
     end
 
-    local raw = dict.map[key]
-    if not raw then
-        return nil
+    local entry = nil
+    if dict.is_bsd then
+        local payload = BinarySearchDict.get(dict, key)
+        if not payload then return nil end
+        entry = parse_en_trans_tsv_payload(payload)
+    else
+        if not dict.map then return nil end
+        local raw = dict.map[key]
+        if not raw then return nil end
+        entry = parse_en_trans_raw(raw)
     end
 
-    local entry = parse_en_trans_raw(raw)
     if dict.parsed_count >= 512 then
         dict.parsed = {}
         dict.parsed_count = 0
@@ -1021,9 +1345,13 @@ function Dicts.format_en_comment(entry, max_meanings, max_cols)
     return "(" .. concat(parts, "；") .. ")"
 end
 
--- Load english-expansion.dict: source<TAB>candidate<TAB>label
+-- Load en_expand_full.tsv (disk binary search, 0 RAM) or legacy english-expansion.dict (in-memory).
+-- TSV payload format: val1<TAB>lbl1[<TAB>val2<TAB>lbl2...]
 function Dicts.load_en_expand(path)
     if not path then return nil end
+    if is_tsv_path(path) then
+        return BinarySearchDict.open(path, { lru_half = 256 })
+    end
     local f = io.open(path, "r")
     if not f then return nil end
     local content = f:read("*a")
@@ -1107,12 +1435,58 @@ function Dicts.load_en_expand(path)
     }
 end
 
+function Dicts.has_en_expand(dict, source)
+    if not dict or not source or source == "" then return false end
+    local key = normalize_en_phrase(source)
+    if key == "" then return false end
+    if dict.is_bsd then
+        return BinarySearchDict.get(dict, key) ~= nil
+    end
+    return dict.map ~= nil and dict.map[key] ~= nil
+end
+
 function Dicts.lookup_en_expand(dict, source)
-    if not dict or not dict.map or not source or source == "" then
+    if not dict or not source or source == "" then
         return nil
     end
     local key = normalize_en_phrase(source)
     if key == "" then return nil end
+
+    if dict.is_bsd then
+        local payload = BinarySearchDict.get(dict, key)
+        if not payload or payload == "" then return nil end
+        local cols = {}
+        local cn = 0
+        local pos = 1
+        while true do
+            local tab = find(payload, "\t", pos, true)
+            cn = cn + 1
+            if tab then
+                cols[cn] = sub(payload, pos, tab - 1)
+                pos = tab + 1
+            else
+                cols[cn] = sub(payload, pos)
+                break
+            end
+        end
+        local res = {}
+        local seen = {}
+        local n = 0
+        local i = 1
+        while i + 1 <= cn do
+            local val = trim(cols[i] or "")
+            local lbl = trim(cols[i + 1] or "")
+            if val ~= "" and lbl ~= "" and not seen[val] then
+                seen[val] = true
+                n = n + 1
+                res[n] = { value = val, label = lbl }
+            end
+            i = i + 2
+        end
+        return n > 0 and res or nil
+    end
+
+    if not dict.map then return nil end
     local raw = dict.map[key]
     if not raw then return nil end
 
@@ -1141,12 +1515,30 @@ function Dicts.lookup_en_expand(dict, source)
 end
 
 function Dicts.complete_en_phrase(dict, prefix, maximum)
-    if not dict or not dict.phrase_prefixes or not prefix or prefix == "" then
+    if not dict or not prefix or prefix == "" then
         return nil
     end
     local lim = maximum or 5
     if lim <= 0 then return nil end
     local key = normalize_en_phrase(prefix)
+    if key == "" then return nil end
+
+    if dict.is_bsd then
+        local hits = BinarySearchDict.scan_prefix(dict, key .. " ", lim, function(_, payload)
+            return find(payload, "\t缩", 1, true) ~= nil
+        end)
+        if not hits then return nil end
+        local res = {}
+        for i = 1, #hits do
+            local p = hits[i].payload
+            local t1 = find(p, "\t", 1, true)
+            local hint = t1 and trim(sub(p, 1, t1 - 1)) or ""
+            res[i] = { phrase = hits[i].key, hint = hint }
+        end
+        return #res > 0 and res or nil
+    end
+
+    if not dict.phrase_prefixes then return nil end
     local phrases = dict.phrase_prefixes[key]
     if not phrases then return nil end
 
@@ -1166,6 +1558,51 @@ function Dicts.complete_en_phrase(dict, prefix, maximum)
         end
     end
     return n > 0 and res or nil
+end
+
+-- Compact high-frequency English word -> tier (1=core, 2=common, 3=medium) set,
+-- loaded LAZILY only when fuzzy typo fallback is triggered (~3 MB RAM, <2ms OSA<=2 probes).
+function Dicts.load_en_fuzzy(path)
+    if not path then return nil end
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local content = f:read("*a")
+    f:close()
+    if not content then return nil end
+
+    local map = {}
+    local pos = 1
+    local len = #content
+    local entries = 0
+    while pos <= len do
+        local nl = find(content, "\n", pos, true)
+        local line_end = nl and (nl - 1) or len
+        if line_end >= pos and byte(content, line_end) == 13 then
+            line_end = line_end - 1
+        end
+        if line_end >= pos then
+            local tab = find(content, "\t", pos, true)
+            if tab and tab < line_end then
+                local w = sub(content, pos, tab - 1)
+                local tier = tonumber(sub(content, tab + 1, line_end)) or 3
+                map[w] = tier
+                entries = entries + 1
+            else
+                local w = sub(content, pos, line_end)
+                if w ~= "" then
+                    map[w] = 3
+                    entries = entries + 1
+                end
+            end
+        end
+        if not nl then break end
+        pos = nl + 1
+    end
+    return {
+        map = map,
+        size = entries,
+        path = path,
+    }
 end
 
 -- Load lua/data/english_chinese.txt: english<TAB>meaning1[<TAB>meaning2...]
@@ -1310,6 +1747,8 @@ local function get_dict(s, kind)
         loaded = Dicts.load_en_ec(path)
     elseif kind == "en_expand" then
         loaded = Dicts.load_en_expand(path)
+    elseif kind == "en_fuzzy" then
+        loaded = Dicts.load_en_fuzzy(path)
     end
 
     cache_bucket[path] = loaded or false
@@ -1317,7 +1756,8 @@ local function get_dict(s, kind)
     return loaded
 end
 
--- Lookup English translation in en_trans first; lazily fall back to english_chinese.txt.
+-- Lookup English translation in en_trans first; lazily fall back to english_chinese.txt
+-- ONLY when legacy (non-BSD) en_trans is used (en_full.tsv already merges english_chinese.txt).
 -- Returns entry, source_tag ("en_trans" | "ec_txt" | nil).
 local function lookup_en_trans_with_fallback(s, word)
     local et_dict = get_dict(s, "en_trans")
@@ -1325,6 +1765,9 @@ local function lookup_en_trans_with_fallback(s, word)
         local entry = Dicts.lookup_en_trans(et_dict, word)
         if entry then
             return entry, "en_trans"
+        end
+        if et_dict.is_bsd then
+            return nil, nil
         end
     end
     local ec_dict = get_dict(s, "en_ec")
@@ -1350,10 +1793,11 @@ local function brief_gloss_text(entry, max_cols)
 end
 
 ------------------------------------------------------------
--- Generic English Fallback Algorithms (Zero Hardcoding, Zero Extra RAM, <15ms)
+-- Generic English Fallback Algorithms (Zero Hardcoding, <4 MB Lazy RAM, <5ms)
 ------------------------------------------------------------
--- Fast OSA<=1 neighborhood hash lookup (0 extra memory, sub-millisecond),
--- escalating to zero-memory streaming OSA<=2 / prefix scan only when Stage A finds 0 hits.
+-- Fast OSA<=1 neighborhood hash lookup (<0.5ms), escalating to OSA<=2 / 2-char completion
+-- ONLY when Stage A finds 0 hits. Uses compact lazy en_fuzzy_vocab.txt (~50-65k words, ~3 MB)
+-- when disk-backed en_full.tsv is active, or legacy in-memory maps in synthetic test mode.
 local function find_fuzzy_en_candidates(s, raw_word, max_results, exclude_set)
     local w = normalize_en_word(raw_word)
     local lw = #w
@@ -1364,12 +1808,17 @@ local function find_fuzzy_en_candidates(s, raw_word, max_results, exclude_set)
     if lim <= 0 then return nil end
 
     local et_dict = get_dict(s, "en_trans")
-    local ec_dict = get_dict(s, "en_ec")
     local ee_dict = get_dict(s, "en_expand")
-    local et_map = et_dict and et_dict.map or nil
+    local fz_dict = get_dict(s, "en_fuzzy")
+    local fz_map = fz_dict and fz_dict.map or nil
+    local et_map = (et_dict and not et_dict.is_bsd) and et_dict.map or nil
+    local ec_dict = (not fz_map and not (et_dict and et_dict.is_bsd)) and get_dict(s, "en_ec") or nil
     local ec_map = ec_dict and ec_dict.map or nil
-    local ee_map = ee_dict and ee_dict.map or nil
-    if not et_map and not ec_map then return nil end
+    local ee_map = (ee_dict and not ee_dict.is_bsd) and ee_dict.map or nil
+
+    if not fz_map and not et_map and not ec_map then
+        return nil
+    end
 
     local hits = {}
     local hit_count = 0
@@ -1381,47 +1830,35 @@ local function find_fuzzy_en_candidates(s, raw_word, max_results, exclude_set)
     end
 
     local b1_w = byte(w, 1)
-    local b2_w = (lw >= 2) and byte(w, 2) or 0
-    local bl_w = byte(w, lw)
-    local bl2_w = (lw >= 2) and byte(w, lw - 1) or 0
+
+    local function probe_in_vocab(cand)
+        if fz_map then
+            local t = fz_map[cand]
+            if t then return t end
+            return nil
+        end
+        if et_map and et_map[cand] ~= nil then return 1 end
+        if ec_map and ec_map[cand] ~= nil then return 3 end
+        return nil
+    end
 
     local function add_hit(cand, dist_score)
         if seen[cand] then return end
-        local in_et = (et_map ~= nil and et_map[cand] ~= nil)
-        local in_ec = (not in_et) and (ec_map ~= nil and ec_map[cand] ~= nil)
-        if not in_et and not in_ec then return end
+        local freq_tier = probe_in_vocab(cand)
+        if not freq_tier then return end
         seen[cand] = true
-        local entry = nil
-        local src_tag = nil
-        if in_et then
-            entry = Dicts.lookup_en_trans(et_dict, cand)
-            src_tag = "en_trans"
-        else
-            entry = Dicts.lookup_en_ec(ec_dict, cand)
-            src_tag = "ec_txt"
-        end
-        local has_ph = (entry and entry.phonetic and entry.phonetic ~= "") and 1 or 0
-        local tier = in_et and (has_ph == 1 and 0 or 1) or 2
-        -- Commonness rank signal: words with morphological expansions and multiple meanings
-        -- (e.g. "default") naturally outrank rare single-gloss entries (e.g. "defat").
-        local has_exp = (ee_map ~= nil and ee_map[cand] ~= nil) and 1 or 0
-        local m_cnt = (entry and entry.meanings) and #entry.meanings or 0
-        local common_score = has_exp * 4 + min(m_cnt, 3)
         local same_first = (byte(cand, 1) == b1_w) and 0 or 1
         hit_count = hit_count + 1
         hits[hit_count] = {
             word = cand,
             dist = dist_score,
-            tier = tier,
-            common_score = common_score,
+            freq_tier = freq_tier,
             same_first = same_first,
             len_diff = abs(#cand - lw),
-            entry = entry,
-            src_tag = src_tag,
         }
     end
 
-    -- Stage A: direct OSA=1 neighborhood probe against O(1) hash maps (zero memory, <0.5ms).
+    -- Stage A: direct OSA=1 neighborhood probe against O(1) hash map (<0.5ms).
     -- A1. Deletions (L probes)
     if lw >= 4 then
         for i = 1, lw do
@@ -1456,21 +1893,15 @@ local function find_fuzzy_en_candidates(s, raw_word, max_results, exclude_set)
         end
     end
 
-    -- Stage B: zero-memory O(1) hash probes for OSA=2 & 2-char prefix completion
-    -- ONLY when Stage A found 0 hits (cold == warm == ~1-2 ms, 0 extra RAM).
+    -- Stage B: O(1) hash probes for OSA=2 & 2-char prefix completion
+    -- ONLY when Stage A found 0 hits (~1-2 ms).
     if hit_count == 0 and lw >= 4 then
-        local function probe2(cand, score)
-            if (et_map ~= nil and et_map[cand] ~= nil) or (ec_map ~= nil and ec_map[cand] ~= nil) then
-                add_hit(cand, score)
-            end
-        end
-
         -- B1. Double deletions (C(L,2) probes, e.g. obboot -> boot)
         if lw >= 5 then
             for i = 1, lw - 1 do
                 local p1 = sub(w, 1, i - 1)
                 for j = i + 1, lw do
-                    probe2(p1 .. sub(w, i + 1, j - 1) .. sub(w, j + 1), 2.0)
+                    add_hit(p1 .. sub(w, i + 1, j - 1) .. sub(w, j + 1), 2.0)
                 end
             end
         end
@@ -1482,13 +1913,13 @@ local function find_fuzzy_en_candidates(s, raw_word, max_results, exclude_set)
                 local ld = lw - 1
                 for j = 1, ld - 1 do
                     if byte(d1, j) ~= byte(d1, j + 1) then
-                        probe2(sub(d1, 1, j - 1) .. sub(d1, j + 1, j + 1) .. sub(d1, j, j) .. sub(d1, j + 2), 2.0)
+                        add_hit(sub(d1, 1, j - 1) .. sub(d1, j + 1, j + 1) .. sub(d1, j, j) .. sub(d1, j + 2), 2.0)
                     end
                 end
             end
         end
 
-        -- B3. One deletion + one substitution (capped to lw <= 12, <= 25*L*(L-1) probes, e.g. obboot -> abbot)
+        -- B3. One deletion + one substitution (capped to lw <= 12)
         if lw >= 5 and lw <= 12 then
             for i = 1, lw do
                 local d1 = sub(w, 1, i - 1) .. sub(w, i + 1)
@@ -1500,31 +1931,31 @@ local function find_fuzzy_en_candidates(s, raw_word, max_results, exclude_set)
                     local score = (j == 1 and i == 1) and 2.2 or 2.0
                     for c = 97, 122 do
                         if c ~= orig_b then
-                            probe2(pfx .. char(c) .. sfx, score)
+                            add_hit(pfx .. char(c) .. sfx, score)
                         end
                     end
                 end
             end
         end
 
-        -- B4. Leading 2-letter substitution (676 probes, covers prefix typos like obboot -> reboot)
+        -- B4. Leading 2-letter substitution (676 probes, e.g. obboot -> reboot)
         if lw >= 5 then
             local tail = sub(w, 3)
             for c1 = 97, 122 do
                 local ch1 = char(c1)
                 local sc = (c1 == b1_w) and 2.0 or 2.2
                 for c2 = 97, 122 do
-                    probe2(ch1 .. char(c2) .. tail, sc)
+                    add_hit(ch1 .. char(c2) .. tail, sc)
                 end
             end
         end
 
-        -- B5. Trailing 2-letter completion (676 probes, covers truncated stems like onboa -> onboard)
+        -- B5. Trailing 2-letter completion (676 probes, e.g. onboa -> onboard)
         if lw >= 4 then
             for c1 = 97, 122 do
                 local w1 = w .. char(c1)
                 for c2 = 97, 122 do
-                    probe2(w1 .. char(c2), 1.6)
+                    add_hit(w1 .. char(c2), 1.6)
                 end
             end
         end
@@ -1534,8 +1965,38 @@ local function find_fuzzy_en_candidates(s, raw_word, max_results, exclude_set)
         return nil
     end
 
+    -- Coarse pre-sort on zero-I/O signals before enriching only the top <= 18 candidates from disk.
     sort(hits, function(a, b)
         if a.dist ~= b.dist then return a.dist < b.dist end
+        if a.freq_tier ~= b.freq_tier then return a.freq_tier < b.freq_tier end
+        if a.same_first ~= b.same_first then return a.same_first < b.same_first end
+        if a.len_diff ~= b.len_diff then return a.len_diff < b.len_diff end
+        return a.word < b.word
+    end)
+
+    local enrich_n = min(hit_count, (lim * 2 > 16) and (lim * 2) or 16)
+    local enriched = {}
+    for i = 1, enrich_n do
+        local h = hits[i]
+        local entry, src_tag = lookup_en_trans_with_fallback(s, h.word)
+        local has_ph = (entry and entry.phonetic and entry.phonetic ~= "") and 1 or 0
+        local has_exp
+        if ee_map then
+            has_exp = (ee_map[h.word] ~= nil) and 1 or 0
+        else
+            has_exp = (ee_dict and Dicts.has_en_expand(ee_dict, h.word)) and 1 or 0
+        end
+        local m_cnt = (entry and entry.meanings) and #entry.meanings or 0
+        h.entry = entry
+        h.src_tag = src_tag
+        h.tier = (src_tag == "en_trans") and (has_ph == 1 and 0 or 1) or 2
+        h.common_score = (4 - h.freq_tier) * 5 + has_exp * 4 + min(m_cnt, 3)
+        enriched[i] = h
+    end
+
+    sort(enriched, function(a, b)
+        if a.dist ~= b.dist then return a.dist < b.dist end
+        if a.freq_tier ~= b.freq_tier then return a.freq_tier < b.freq_tier end
         if a.tier ~= b.tier then return a.tier < b.tier end
         if a.common_score ~= b.common_score then return a.common_score > b.common_score end
         if a.same_first ~= b.same_first then return a.same_first < b.same_first end
@@ -1543,14 +2004,14 @@ local function find_fuzzy_en_candidates(s, raw_word, max_results, exclude_set)
         return a.word < b.word
     end)
 
-    if hit_count > lim then
+    if enrich_n > lim then
         local trimmed = {}
         for i = 1, lim do
-            trimmed[i] = hits[i]
+            trimmed[i] = enriched[i]
         end
         return trimmed, hit_count
     end
-    return hits, hit_count
+    return enriched, hit_count
 end
 
 -- Check whether a candidate variant exists in any English dictionary.
@@ -1726,6 +2187,7 @@ local function try_stem_en_variant(s, ee_dict, clean_source)
 end
 
 -- Level 2: generic two-word / productive-prefix decompounding (len >= 5, pure letters).
+-- Guards short 3-letter pieces against obscure abbreviations in 773k ECDICT (e.g. def+aut).
 local function try_decompound_en(s, ee_dict, word)
     local w = normalize_en_word(word)
     local lw = #w
@@ -1734,70 +2196,98 @@ local function try_decompound_en(s, ee_dict, word)
     end
 
     local et_dict = get_dict(s, "en_trans")
-    local ec_dict = get_dict(s, "en_ec")
-    local et_map = et_dict and et_dict.map or nil
+    local ec_dict = (not (et_dict and et_dict.is_bsd)) and get_dict(s, "en_ec") or nil
     local ec_map = ec_dict and ec_dict.map or nil
-    local ee_map = ee_dict and ee_dict.map or nil
+
+    local function is_substantive_piece(piece, entry, in_ee)
+        if #piece >= 4 then
+            if in_ee then return true end
+            if entry and entry.phonetic and entry.phonetic ~= "" then return true end
+            if entry and entry.meanings and #entry.meanings > 0 then
+                local lbl = entry.meanings[1].label or ""
+                if lbl ~= "abbr." then return true end
+            end
+            return false
+        end
+        -- 3-letter piece (when not a known productive prefix): must be a real common word
+        -- with phonetic + non-abbreviation meaning or morphological expansion.
+        if in_ee then return true end
+        if entry and entry.phonetic and entry.phonetic ~= "" and entry.meanings and #entry.meanings > 0 then
+            local lbl = entry.meanings[1].label or ""
+            if lbl ~= "abbr." then return true end
+        end
+        return false
+    end
 
     local best = nil
     for i = 2, lw - 3 do
         local left = sub(w, 1, i)
         local right = sub(w, i + 1)
-        local r_in_et = (et_map ~= nil and et_map[right] ~= nil)
-        local r_in_ec = (ec_map ~= nil and ec_map[right] ~= nil)
-        local r_in_ee = (ee_map ~= nil and ee_map[right] ~= nil)
+        local r_in_et = et_dict ~= nil and Dicts.has_en_trans(et_dict, right)
+        local r_in_ec = (not r_in_et) and (ec_map ~= nil and ec_map[right] ~= nil)
+        local r_in_ee = ee_dict ~= nil and Dicts.has_en_expand(ee_dict, right)
 
         if r_in_et or r_in_ec or r_in_ee then
             local l_is_prefix = (COMMON_PREFIXES[left] ~= nil)
-            local l_in_et = (et_map ~= nil and et_map[left] ~= nil)
-            local l_in_ec = (ec_map ~= nil and ec_map[left] ~= nil)
+            local l_in_et = (not l_is_prefix and #left >= 3 and et_dict ~= nil) and Dicts.has_en_trans(et_dict, left) or false
+            local l_in_ec = (not l_is_prefix and not l_in_et and #left >= 3 and ec_map ~= nil) and (ec_map[left] ~= nil) or false
             -- Guard 2-letter left segments strictly against spurious element/abbrev splits (e.g. ob+boot).
             local left_ok = l_is_prefix or (#left >= 3 and (l_in_et or l_in_ec))
 
             if left_ok then
                 local r_entry, r_src = lookup_en_trans_with_fallback(s, right)
-                local score = 0
-                if r_in_et then
-                    score = score + 50
-                    if r_entry and r_entry.phonetic and r_entry.phonetic ~= "" then
-                        score = score + 15
-                    end
-                elseif r_in_ec then
-                    score = score + 25
-                else
-                    score = score + 10
-                end
-                if r_in_ee then
-                    score = score + 12
-                end
-                if #left >= 3 and l_in_et then
-                    score = score + 38
-                elseif l_is_prefix then
-                    score = score + 32
-                elseif #left >= 3 and l_in_ec then
-                    score = score + 18
-                end
-                -- Prefer longer, substantive right-hand stems (head-final English compounds).
-                score = score + #right * 4
-                if #left >= 3 then
-                    score = score + min(#left, 5) * 2
+                local r_ok = is_substantive_piece(right, r_entry, r_in_ee)
+                local l_entry, l_src = nil, nil
+                local l_ok = l_is_prefix
+                if not l_ok and #left >= 3 then
+                    l_entry, l_src = lookup_en_trans_with_fallback(s, left)
+                    local l_in_ee = ee_dict ~= nil and Dicts.has_en_expand(ee_dict, left)
+                    l_ok = is_substantive_piece(left, l_entry, l_in_ee)
                 end
 
-                if not best or score > best.score then
-                    local l_entry, l_src = nil, nil
-                    if #left >= 3 then
-                        l_entry, l_src = lookup_en_trans_with_fallback(s, left)
+                if r_ok and l_ok then
+                    local score = 0
+                    if r_in_et then
+                        score = score + 50
+                        if r_entry and r_entry.phonetic and r_entry.phonetic ~= "" then
+                            score = score + 15
+                        end
+                    elseif r_in_ec then
+                        score = score + 25
+                    else
+                        score = score + 10
                     end
-                    best = {
-                        left = left,
-                        right = right,
-                        score = score,
-                        l_is_prefix = l_is_prefix,
-                        l_entry = l_entry,
-                        l_src = l_src,
-                        r_entry = r_entry,
-                        r_src = r_src,
-                    }
+                    if r_in_ee then
+                        score = score + 12
+                    end
+                    if #left >= 3 and l_in_et then
+                        score = score + 38
+                    elseif l_is_prefix then
+                        score = score + 32
+                    elseif #left >= 3 and l_in_ec then
+                        score = score + 18
+                    end
+                    -- Prefer longer, substantive right-hand stems (head-final English compounds).
+                    score = score + #right * 4
+                    if #left >= 3 then
+                        score = score + min(#left, 5) * 2
+                    end
+
+                    if not best or score > best.score then
+                        if not l_entry and #left >= 3 then
+                            l_entry, l_src = lookup_en_trans_with_fallback(s, left)
+                        end
+                        best = {
+                            left = left,
+                            right = right,
+                            score = score,
+                            l_is_prefix = l_is_prefix,
+                            l_entry = l_entry,
+                            l_src = l_src,
+                            r_entry = r_entry,
+                            r_src = r_src,
+                        }
+                    end
                 end
             end
         end
@@ -1887,6 +2377,7 @@ function Core.new_state(cfg, opts)
         _dict_en_trans = nil,
         _dict_en_ec = nil,
         _dict_en_expand = nil,
+        _dict_en_fuzzy = nil,
     }
 end
 
@@ -2340,6 +2831,152 @@ function Core.build_en_expand_overlay(s, raw_source, seg_start, seg_end, preedit
     }
 end
 
+-- Strict check for normal-mode 0-candidate pure-English input (^[A-Za-z][A-Za-z0-9'_-]*$).
+local function is_zero_cand_english_input(s, min_len)
+    if type(s) ~= "string" or #s < (min_len or 4) then return false end
+    local b1 = byte(s, 1)
+    if not ((b1 >= 65 and b1 <= 90) or (b1 >= 97 and b1 <= 122)) then
+        return false
+    end
+    for i = 2, #s do
+        local b = byte(s, i)
+        if not ((b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+            or (b >= 48 and b <= 57) or b == 39 or b == 45 or b == 95)
+        then
+            return false
+        end
+    end
+    return true
+end
+
+-- Normal-mode lightweight fallback when ALL upstream translators yield 0 candidates
+-- for a pure ASCII English input (len >= 4). Prevents the candidate bar from vanishing
+-- while strictly honoring #16 width budgets and preserving diagnostic vocab-gap visibility
+-- via explicit candidate types (en_fallback_fuzzy / en_fallback_norm / en_fallback_decomp / en_fallback_raw).
+function Core.build_normal_zero_cand_fallback(s, raw_input)
+    local cfg = s.cfg
+    if not cfg.enabled or not cfg.en_zero_cand_fallback then
+        return nil
+    end
+    if not is_zero_cand_english_input(raw_input, cfg.en_zero_cand_fallback_min_len) then
+        return nil
+    end
+
+    local max_n = cfg.en_zero_cand_fallback_max or 3
+    if max_n <= 0 then return nil end
+    local max_cols = cfg.en_comment_max_cols or 20
+    local max_cmt_cands = cfg.en_comment_max_candidates or 2
+    local total_max_cols = cfg.en_comment_total_max_cols or 32
+
+    local ee_dict = get_dict(s, "en_expand")
+    local items = {}
+    local seen = {}
+    local annotated = 0
+    local total_cols = 0
+
+    local function push(text_val, raw_cmt, cand_type)
+        if #items >= max_n then return end
+        local key = lower(trim(text_val))
+        if key == "" or seen[key] then return end
+        seen[key] = true
+        local final_cmt = ""
+        if raw_cmt and raw_cmt ~= ""
+            and (max_cmt_cands <= 0 or annotated < max_cmt_cands)
+            and (total_max_cols <= 0 or total_cols < total_max_cols)
+        then
+            local c = raw_cmt
+            if max_cols > 0 and utf8_display_width(c) > max_cols then
+                -- Keep outer parentheses tidy
+                local inner = (#c >= 2 and sub(c, 1, 1) == "(" and sub(c, -1) == ")") and sub(c, 2, -2) or c
+                local trunc = truncate_utf8_cols(inner, max_cols - 2)
+                c = "(" .. trunc .. ")"
+            end
+            local cw = utf8_display_width(c)
+            if total_max_cols <= 0 or annotated == 0 or (total_cols + cw <= total_max_cols) then
+                final_cmt = c
+                annotated = annotated + 1
+                total_cols = total_cols + cw
+            end
+        end
+        items[#items + 1] = {
+            text = text_val,
+            comment = final_cmt,
+            type = cand_type,
+        }
+    end
+
+    local function gloss_cmt(entry)
+        if not entry then return "" end
+        return Dicts.format_en_comment(entry, 1, max_cols)
+    end
+
+    -- 1. Exact hit in expanded disk dict (rare case: in 773k en_full but not in Rime table.bin)
+    local exact_entry = lookup_en_trans_with_fallback(s, raw_input)
+    if exact_entry then
+        push(raw_input, gloss_cmt(exact_entry), "en_fallback_norm")
+        return items
+    end
+
+    -- 2. Normalization / generic stem reduction
+    local norm_hit = try_normalize_en_variant(s, ee_dict, raw_input)
+        or try_stem_en_variant(s, ee_dict, raw_input)
+    if norm_hit then
+        local g = brief_gloss_text(norm_hit.trans, max_cols - 2)
+        if norm_hit.is_stem then
+            local c1 = (g ~= "") and ("(" .. norm_hit.variant .. "·" .. g .. ")") or ("(词干:" .. norm_hit.variant .. ")")
+            push(raw_input, c1, "en_fallback_norm")
+            push(norm_hit.variant, gloss_cmt(norm_hit.trans), "en_fallback_norm")
+        else
+            push(norm_hit.variant, gloss_cmt(norm_hit.trans), "en_fallback_norm")
+            push(raw_input, "(原串)", "en_fallback_raw")
+        end
+        return items
+    end
+
+    -- 3. Generic two-word / productive-prefix decompounding (e.g. preboot -> pre+boot)
+    local dec = try_decompound_en(s, ee_dict, raw_input)
+    if dec then
+        local rg = brief_gloss_text(dec.r_entry, 10)
+        local c1 = (rg ~= "")
+            and ("(" .. dec.left .. "+" .. dec.right .. "·" .. rg .. ")")
+            or ("(拆:" .. dec.left .. "+" .. dec.right .. ")")
+        push(raw_input, c1, "en_fallback_decomp")
+        push(dec.right, gloss_cmt(dec.r_entry), "en_fallback_decomp")
+        if #items < max_n then
+            local fz = find_fuzzy_en_candidates(s, raw_input, 1, seen)
+            if fz and fz[1] and fz[1].dist <= 1.0 then
+                push(fz[1].word, gloss_cmt(fz[1].entry), "en_fallback_fuzzy")
+            end
+        end
+        return items
+    end
+
+    -- 4. Fast fuzzy typo correction (e.g. defaut -> default, obboot -> onboot/reboot/boot)
+    local fz = find_fuzzy_en_candidates(s, raw_input, max_n, nil)
+    if fz and #fz > 0 then
+        if fz[1].dist <= 1.0 then
+            -- High-confidence 1-edit typo: put correction #1 so Space fixes it, raw string #2
+            push(fz[1].word, gloss_cmt(fz[1].entry), "en_fallback_fuzzy")
+            push(raw_input, "(原串)", "en_fallback_raw")
+            if fz[2] then
+                push(fz[2].word, gloss_cmt(fz[2].entry), "en_fallback_fuzzy")
+            end
+        else
+            -- OSA=2 fuzzy: put top 2 fuzzy candidates + raw string as #3
+            push(fz[1].word, gloss_cmt(fz[1].entry), "en_fallback_fuzzy")
+            if fz[2] then
+                push(fz[2].word, gloss_cmt(fz[2].entry), "en_fallback_fuzzy")
+            end
+            push(raw_input, "(原串)", "en_fallback_raw")
+        end
+        return items
+    end
+
+    -- 5. Absolute floor: emit raw string candidate so candidate bar never vanishes silently
+    push(raw_input, "", "en_fallback_raw")
+    return items
+end
+
 function Core.annotate_english_comment(s, text, existing_comment)
     local cfg = s.cfg
     if not cfg.enabled or not cfg.en_comment_enabled then
@@ -2513,8 +3150,12 @@ function Core.try_open_overlay(s, ctx)
     local cand, seg, sel_idx = get_highlighted_candidate(ctx)
     local seg_start = (cand and cand.start) or (seg and seg.start) or 0
     local seg_end = (cand and cand._end) or (seg and seg._end) or #full_input
-    local cand_text = cand and cand.text or ""
-    local preedit = (cand and cand.preedit and cand.preedit ~= "") and cand.preedit or full_input
+    local cand_type = cand and cand.type or ""
+    local is_en_fallback = type(cand_type) == "string" and sub(cand_type, 1, 12) == "en_fallback_"
+    -- If the highlighted candidate was synthesized by our normal-mode 0-candidate fallback,
+    -- look up full_input directly so ';' shows the full overlay for what the user actually typed.
+    local cand_text = is_en_fallback and full_input or (cand and cand.text or "")
+    local preedit = is_en_fallback and full_input or ((cand and cand.preedit and cand.preedit ~= "") and cand.preedit or full_input)
 
     local trimmed = trim(cand_text)
     local overlay = nil
@@ -2752,22 +3393,27 @@ function F.func(input, env)
         end
     end
 
-    -- 2. Normal mode: non-intrusive concise Chinese comment on regular English candidates.
-    if not s.cfg.en_comment_enabled or is_special_context(ctx) then
+    -- 2. Normal mode: non-intrusive concise Chinese comment on regular English candidates,
+    --    plus lightweight pure-English fallback when upstream yields 0 candidates.
+    if is_special_context(ctx) then
         for cand in input:iter() do
             yield(cand)
         end
         return
     end
 
+    local do_comment = s.cfg.en_comment_enabled == true
     local annotated = 0
     local total_comment_cols = 0
     local max_cands = s.cfg.en_comment_max_candidates or 0
     local total_max_cols = s.cfg.en_comment_total_max_cols or 0
+    local yielded = 0
 
     for cand in input:iter() do
+        yielded = yielded + 1
         local out_cand = cand
-        if (max_cands <= 0 or annotated < max_cands)
+        if do_comment
+            and (max_cands <= 0 or annotated < max_cands)
             and (total_max_cols <= 0 or total_comment_cols < total_max_cols)
         then
             local ok, cmt = pcall(Core.annotate_english_comment, s, cand.text, cand.comment)
@@ -2788,6 +3434,25 @@ function F.func(input, env)
         end
         yield(out_cand)
     end
+
+    -- Zero-candidate pure-English fallback (never runs when ANY Chinese or English candidate exists!)
+    if yielded == 0 and s.cfg.en_zero_cand_fallback and ctx then
+        local raw_input = ctx.input or ""
+        local ok_fb, fb_items = pcall(Core.build_normal_zero_cand_fallback, s, raw_input)
+        if ok_fb and fb_items and #fb_items > 0 then
+            local comp = ctx.composition
+            local seg = (comp and not comp:empty() and comp.back) and comp:back() or nil
+            local seg_start = (seg and seg.start) or 0
+            local seg_end = (seg and seg._end) or #raw_input
+            for i = 1, #fb_items do
+                local item = fb_items[i]
+                local cand = Candidate(item.type, seg_start, seg_end, item.text, item.comment or "")
+                cand.preedit = raw_input
+                cand.quality = 100 - i
+                yield(cand)
+            end
+        end
+    end
 end
 
 function F.fini(env)
@@ -2799,6 +3464,7 @@ return {
     F = F,
     _core = Core,
     _dicts = Dicts,
+    _bsd = BinarySearchDict,
     _defaults = DEFAULTS,
     _helpers = {
         trim = trim,

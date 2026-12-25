@@ -1,0 +1,28 @@
+# Rime dictionary
+# encoding: utf-8
+# Minimal tracked fallback stub for clean repo builds.
+# Run script/build-comprehensive-dicts.py to generate the full ~100k-word extension table.
+---
+name: en_ext_ylang
+version: "1.0"
+sort: by_weight
+...
+repo	repo	3500
+onboarding	onboarding	3200
+onboot	onboot	4500
+on-boot	onboot	900
+ops	ops	2800
+lxc	lxc	2200
+backport	backport	2400
+rerank	rerank	2400
+unfollow	unfollow	2400
+subagent	subagent	2400
+worktree	worktree	2400
+webhook	webhook	2400
+kubectl	kubectl	2400
+preedit	preedit	2200
+tailscale	tailscale	2400
+syncthing	syncthing	2400
+fcitx	fcitx	2400
+fcitx5	fcitx5	2400
+donut	donut	2200

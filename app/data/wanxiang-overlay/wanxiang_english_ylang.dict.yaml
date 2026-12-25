@@ -1,0 +1,12 @@
+# Rime dictionary
+# encoding: utf-8
+# Expanded English completion wrapper: keeps upstream dicts/en.dict.yaml untouched
+# and imports the generated dicts/en_ext_ylang.dict.yaml extension table.
+---
+name: wanxiang_english_ylang
+version: "1.0"
+sort: by_weight
+import_tables:
+  - dicts/en
+  - dicts/en_ext_ylang
+...
