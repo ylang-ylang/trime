@@ -19,6 +19,7 @@ import com.osfans.trime.ime.candidates.popup.PopupCandidatesLayout
 import com.osfans.trime.ime.candidates.popup.PopupCandidatesMode
 import com.osfans.trime.ime.composition.PopupPosition
 import com.osfans.trime.ime.core.InlinePreeditMode
+import com.osfans.trime.ime.voice.VoiceProtocol
 import com.osfans.trime.util.InputMethodUtils
 import com.osfans.trime.util.appContext
 import java.lang.ref.WeakReference
@@ -49,6 +50,7 @@ class AppPrefs(
     val keyboard = Keyboard(shared).register()
     val candidates = Candidates(shared).register()
     val clipboard = Clipboard(shared).register()
+    val voice = Voice(shared).register()
     val advanced = Advanced(shared).register()
 
     @Keep
@@ -431,6 +433,64 @@ class AppPrefs(
             CLIPBOARD_RETURN_AFTER_PASTE,
             true,
         ) { clipboardListening.getValue() }
+    }
+
+    class Voice(
+        shared: SharedPreferences,
+    ) : PreferenceDelegateOwner(shared, R.string.voice_input) {
+        companion object {
+            const val SERVER_URL = "voice_server_url"
+            const val API_TOKEN = "voice_api_token"
+            const val MODE = "voice_mode"
+            const val ENABLE_REFINE = "voice_enable_refine"
+            const val HOTWORDS = "voice_hotwords"
+            const val USE_BUILTIN_VOICE_INPUT = "voice_use_builtin"
+        }
+
+        enum class Mode(
+            override val stringRes: Int,
+            val wireValue: String,
+        ) : PreferenceDelegateEnum {
+            TAP(R.string.voice_mode_tap, "tap"),
+            HOLD(R.string.voice_mode_hold, "hold"),
+        }
+
+        val serverUrl = editText(
+            R.string.voice_server_url,
+            SERVER_URL,
+            VoiceProtocol.DEFAULT_SERVER_URL,
+            R.string.voice_server_url_hint,
+        )
+
+        val apiToken = secretEditText(
+            R.string.voice_api_token,
+            API_TOKEN,
+            "",
+            R.string.voice_api_token_hint,
+        )
+
+        val mode = enum(R.string.voice_mode, MODE, Mode.TAP)
+
+        val enableRefine = switch(
+            R.string.voice_enable_refine,
+            ENABLE_REFINE,
+            true,
+            R.string.voice_enable_refine_summary,
+        )
+
+        val hotwords = editText(
+            R.string.voice_hotwords,
+            HOTWORDS,
+            "",
+            R.string.voice_hotwords_hint,
+        )
+
+        val useBuiltinVoiceInput = switch(
+            R.string.voice_use_builtin,
+            USE_BUILTIN_VOICE_INPUT,
+            true,
+            R.string.voice_use_builtin_summary,
+        )
     }
 
     class Advanced(

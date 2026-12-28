@@ -25,8 +25,8 @@ android {
         applicationId = "com.osfans.trime.ylang"
         minSdk = 21
         targetSdk = 37
-        versionCode = 20261108
-        versionName = "3.3.13-ylang.7"
+        versionCode = 20261109
+        versionName = "3.3.13-ylang.8"
 
         multiDexEnabled = true
         buildConfigField("String", "BUILDER", "\"${project.builder}\"")
@@ -154,6 +154,7 @@ dependencies {
     implementation(libs.kodein.di)
     implementation(libs.kaml)
     implementation(libs.storageaccess)
+    implementation(libs.okhttp)
     implementation(libs.splitties.bitflags)
     implementation(libs.splitties.systemservices)
     implementation(libs.splitties.views.dsl)
@@ -171,6 +172,7 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotest.runner.junit5)
     testImplementation(libs.kotest.assertions.core)
+    testImplementation(libs.okhttp.mockwebserver)
     androidTestImplementation(libs.junit)
 }
 

@@ -1,0 +1,183 @@
+/*
+ * SPDX-FileCopyrightText: 2026 ylang-ylang
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+package com.osfans.trime.ui.main.settings
+
+import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.lifecycleScope
+import androidx.preference.Preference
+import androidx.preference.PreferenceScreen
+import com.hjq.permissions.OnPermissionCallback
+import com.hjq.permissions.Permission
+import com.hjq.permissions.XXPermissions
+import com.osfans.trime.R
+import com.osfans.trime.data.prefs.AppPrefs
+import com.osfans.trime.data.prefs.PreferenceDelegateFragment
+import com.osfans.trime.ime.voice.VoiceSttClient
+import com.osfans.trime.ui.common.withLoadingDialog
+import com.osfans.trime.util.addCategory
+import com.osfans.trime.util.addPreference
+import com.osfans.trime.util.toast
+import kotlinx.coroutines.launch
+
+class VoiceSettingsFragment : PreferenceDelegateFragment(AppPrefs.defaultInstance().voice) {
+    private val voicePrefs = AppPrefs.defaultInstance().voice
+    private var permissionPreference: Preference? = null
+
+    override fun onPreferenceUiCreated(screen: PreferenceScreen) {
+        val ctx = screen.context
+        screen.addCategory(R.string.voice_diagnostics_category) {
+            isIconSpaceReserved = false
+            val permPref =
+                Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    setTitle(R.string.voice_permission_status)
+                    setOnPreferenceClickListener {
+                        requestRecordAudioPermission()
+                        true
+                    }
+                }
+            permissionPreference = permPref
+            addPreference(permPref)
+
+            addPreference(
+                R.string.voice_test_connection,
+                R.string.voice_test_connection_summary,
+            ) {
+                runConnectionTest()
+            }
+        }
+        refreshPermissionSummary()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPermissionSummary()
+    }
+
+    override fun onDestroyView() {
+        permissionPreference = null
+        super.onDestroyView()
+    }
+
+    private fun refreshPermissionSummary() {
+        val ctx = context ?: return
+        val granted = XXPermissions.isGranted(ctx, Permission.RECORD_AUDIO)
+        permissionPreference?.setSummary(
+            if (granted) {
+                R.string.voice_permission_granted
+            } else {
+                R.string.voice_permission_not_granted
+            },
+        )
+    }
+
+    private fun requestRecordAudioPermission() {
+        val ctx = requireContext()
+        if (XXPermissions.isGranted(ctx, Permission.RECORD_AUDIO)) {
+            ctx.toast(R.string.voice_permission_already_granted)
+            refreshPermissionSummary()
+            return
+        }
+        XXPermissions
+            .with(ctx)
+            .permission(Permission.RECORD_AUDIO)
+            .request(
+                object : OnPermissionCallback {
+                    override fun onGranted(
+                        permissions: MutableList<String>,
+                        allGranted: Boolean,
+                    ) {
+                        refreshPermissionSummary()
+                        if (allGranted) {
+                            ctx.toast(R.string.voice_permission_granted)
+                        }
+                    }
+
+                    override fun onDenied(
+                        permissions: MutableList<String>,
+                        doNotAskAgain: Boolean,
+                    ) {
+                        refreshPermissionSummary()
+                        if (doNotAskAgain) {
+                            ctx.toast(R.string.voice_permission_denied_permanently)
+                            XXPermissions.startPermissionActivity(ctx, permissions)
+                        } else {
+                            ctx.toast(R.string.voice_permission_denied)
+                        }
+                    }
+                },
+            )
+    }
+
+    private fun runConnectionTest() {
+        val ctx = requireContext()
+        val serverUrl = voicePrefs.serverUrl.getValue()
+        val apiToken = voicePrefs.apiToken.getValue()
+        val enableRefine = voicePrefs.enableRefine.getValue()
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            var result: VoiceSttClient.ConnectionTestResult? = null
+            withLoadingDialog(ctx, R.string.voice_test_connection_testing) {
+                result =
+                    VoiceSttClient.shared.testConnection(
+                        serverUrl = serverUrl,
+                        apiToken = apiToken,
+                        enableRefine = enableRefine,
+                    )
+            }
+            if (!isAdded) return@launch
+            result?.let { showConnectionTestDialog(it) }
+        }
+    }
+
+    private fun showConnectionTestDialog(result: VoiceSttClient.ConnectionTestResult) {
+        val ctx = requireContext()
+        val message =
+            buildString {
+                if (result.healthOk) {
+                    val codecs =
+                        result.codecs.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "-"
+                    appendLine(getString(R.string.voice_test_health_ok, codecs))
+                } else {
+                    appendLine(
+                        getString(
+                            R.string.voice_test_health_failed,
+                            result.healthError ?: getString(R.string.voice_error_network_generic),
+                        ),
+                    )
+                }
+
+                when {
+                    !result.healthOk -> Unit
+
+                    !result.tokenChecked ->
+                        append(getString(R.string.voice_test_auth_skipped))
+
+                    result.authOk ->
+                        append(getString(R.string.voice_test_auth_ok))
+
+                    result.authHttpCode == 401 || result.authHttpCode == 403 ->
+                        append(getString(R.string.voice_test_auth_invalid_token, result.authHttpCode))
+
+                    else ->
+                        append(
+                            getString(
+                                R.string.voice_test_auth_failed,
+                                result.authError ?: getString(R.string.voice_error_network_generic),
+                            ),
+                        )
+                }
+            }.trimEnd()
+
+        AlertDialog
+            .Builder(ctx)
+            .setTitle(R.string.voice_test_connection)
+            .setMessage(message)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+}

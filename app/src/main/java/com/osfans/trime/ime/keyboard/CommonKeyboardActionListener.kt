@@ -27,6 +27,7 @@ import com.osfans.trime.ime.core.TrimeInputMethodService
 import com.osfans.trime.ime.dialog.EnabledSchemaPickerDialog
 import com.osfans.trime.ime.switches.SwitchOptionWindow
 import com.osfans.trime.ime.symbol.LiquidWindow
+import com.osfans.trime.ime.voice.VoiceInputWindow
 import com.osfans.trime.ime.window.BoardWindowManager
 import com.osfans.trime.ui.main.settings.ColorPickerDialog
 import com.osfans.trime.ui.main.settings.SoundEffectPickerDialog
@@ -143,7 +144,7 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
                         KeyEvent.KEYCODE_SETTINGS -> handleSettings(action)
                         KeyEvent.KEYCODE_PROG_RED -> showColorPicker()
                         KeyEvent.KEYCODE_MENU -> showEnabledSchemaPicker()
-                        KeyEvent.KEYCODE_VOICE_ASSIST -> switchToVoiceInputMethod()
+                        KeyEvent.KEYCODE_VOICE_ASSIST -> handleVoiceAssist()
                         else -> handleDefaultKeyAction(action)
                     }
                 }
@@ -181,6 +182,7 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
                 when (action.command) {
                     "liquid_keyboard" -> handleLiquidKeyboard(arg)
                     "menu_keyboard" -> windowManager.attachWindow(SwitchOptionWindow(di))
+                    "voice_input" -> windowManager.attachWindow(VoiceInputWindow(di))
                     "clipboard_window" -> handleClipboardWindow(arg)
                     "set_color_scheme" -> handleColorScheme(arg)
                     "set_theme" -> handleTheme(arg)
@@ -316,7 +318,16 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
                     "color" -> showColorPicker()
                     "schema" -> AppUtils.launchMainToSchemaList(context)
                     "sound" -> showSoundEffectPicker()
+                    "voice" -> AppUtils.launchMainToVoiceSettings(context)
                     else -> AppUtils.launchMainActivity(service)
+                }
+            }
+
+            private fun handleVoiceAssist() {
+                if (prefs.voice.useBuiltinVoiceInput.getValue()) {
+                    windowManager.attachWindow(VoiceInputWindow(di))
+                } else {
+                    switchToVoiceInputMethod()
                 }
             }
 

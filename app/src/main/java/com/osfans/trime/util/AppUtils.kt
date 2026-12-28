@@ -13,6 +13,7 @@ import com.osfans.trime.ui.main.ClipEditActivity
 import com.osfans.trime.ui.main.LogActivity
 import com.osfans.trime.ui.main.MainActivity
 import com.osfans.trime.ui.main.NavigationRoute
+import com.osfans.trime.ui.main.VoicePermissionActivity
 import timber.log.Timber
 
 object AppUtils {
@@ -63,6 +64,14 @@ object AppUtils {
     fun launchMainToSchemaList(context: Context) = launchMainToDest(context, NavigationRoute.SchemaList)
 
     fun launchMainToKeyboard(context: Context) = launchMainToDest(context, NavigationRoute.VirtualKeyboard)
+
+    fun launchMainToVoiceSettings(context: Context) = launchMainToDest(context, NavigationRoute.Voice)
+
+    fun launchVoicePermission(context: Context) {
+        context.startActivity<VoicePermissionActivity> {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
 
     fun launchMainToAppUpdate(context: Context) {
         context.startActivity<MainActivity> {

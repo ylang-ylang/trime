@@ -39,6 +39,10 @@ class InputBroadcaster : InputBroadcastReceiver {
         receivers.forEach { it.onStartInput(info) }
     }
 
+    override fun onFinishInputView() {
+        receivers.forEach { it.onFinishInputView() }
+    }
+
     override fun onSelectionUpdate(
         start: Int,
         end: Int,

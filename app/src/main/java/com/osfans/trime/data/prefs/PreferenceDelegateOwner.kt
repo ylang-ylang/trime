@@ -152,7 +152,23 @@ abstract class PreferenceDelegateOwner(
         enableUiOn: (() -> Boolean)? = null,
     ): PreferenceDelegate<String> {
         val pref = PreferenceDelegate(sharedPreferences, key, defaultValue)
-        val ui = PreferenceDelegateUi.EditText(title, key, defaultValue, message, enableUiOn)
+        val ui = PreferenceDelegateUi.EditText(title, key, defaultValue, message, false, enableUiOn)
+        pref.register()
+        ui.registerUi()
+        return pref
+    }
+
+    protected fun secretEditText(
+        @StringRes
+        title: Int,
+        key: String,
+        defaultValue: String,
+        @StringRes
+        message: Int? = null,
+        enableUiOn: (() -> Boolean)? = null,
+    ): PreferenceDelegate<String> {
+        val pref = PreferenceDelegate(sharedPreferences, key, defaultValue)
+        val ui = PreferenceDelegateUi.EditText(title, key, defaultValue, message, true, enableUiOn)
         pref.register()
         ui.registerUi()
         return pref

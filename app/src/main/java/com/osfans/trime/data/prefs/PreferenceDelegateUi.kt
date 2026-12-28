@@ -5,11 +5,14 @@
 package com.osfans.trime.data.prefs
 
 import android.content.Context
+import android.text.InputType
 import androidx.annotation.StringRes
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.Preference
 import androidx.preference.SwitchPreference
+import com.osfans.trime.R
+import com.osfans.trime.ime.voice.VoiceProtocol
 import com.osfans.trime.ui.main.settings.DialogSeekBarPreference
 import com.osfans.trime.ui.main.settings.EditTextIntPreference
 
@@ -116,13 +119,30 @@ abstract class PreferenceDelegateUi<T : Preference>(
         val defaultValue: String,
         @StringRes
         val message: Int? = null,
+        val isSecret: Boolean = false,
         enableUiOn: (() -> Boolean)? = null,
     ) : PreferenceDelegateUi<EditTextPreference>(key, enableUiOn) {
         override fun createUi(context: Context) = EditTextPreference(context).apply {
             key = this@EditText.key
             isIconSpaceReserved = false
             isSingleLineTitle = false
-            summaryProvider = EditTextPreference.SimpleSummaryProvider.getInstance()
+            if (this@EditText.isSecret) {
+                summaryProvider = Preference.SummaryProvider<EditTextPreference> { pref ->
+                    val masked = VoiceProtocol.maskSecretToken(pref.text.orEmpty())
+                    if (masked == null) {
+                        context.getString(R.string.voice_token_not_configured)
+                    } else {
+                        context.getString(R.string.voice_token_configured_masked, masked)
+                    }
+                }
+                setOnBindEditTextListener { editText ->
+                    editText.inputType =
+                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    editText.setSelection(editText.text?.length ?: 0)
+                }
+            } else {
+                summaryProvider = EditTextPreference.SimpleSummaryProvider.getInstance()
+            }
             setDefaultValue(this@EditText.defaultValue)
             setTitle(this@EditText.title)
             setDialogTitle(this@EditText.title)

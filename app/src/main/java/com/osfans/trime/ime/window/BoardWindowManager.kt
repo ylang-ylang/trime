@@ -117,6 +117,22 @@ class BoardWindowManager(override val di: DI) : DIAware {
         currentWindow?.refreshColors()
     }
 
+    /** Detaches the current window when the host InputView is torn down. */
+    fun detachCurrentWindow() {
+        val oldWindow = currentWindow ?: return
+        val oldView = currentView
+        oldWindow.onDetached()
+        if (oldView != null) {
+            view.removeView(oldView)
+        }
+        broadcaster.onWindowDetached(oldWindow)
+        if (oldWindow !is ResidentWindow) {
+            broadcaster.removeReceiver(oldWindow)
+        }
+        currentWindow = null
+        currentView = null
+    }
+
     val view: FrameLayout by lazy { context.frameLayout(R.id.input_window) }
 
     fun isAttached(window: BoardWindow) = currentWindow === window

@@ -325,6 +325,10 @@ class InputView(
         }
     }
 
+    fun finishInput() {
+        broadcaster.onFinishInputView()
+    }
+
     fun updateEnterKeyLabel(info: EditorInfo) {
         enterKeyDisplay.updateLabelOnEditorInfo(info)
     }
@@ -381,6 +385,7 @@ class InputView(
         // cancel the notification job and clear all broadcast receivers,
         // implies that InputView should not be attached again after detached.
         updateWindowViewHeightJob.cancel()
+        windowManager.detachCurrentWindow()
         popup.root.removeAllViews()
         broadcaster.clear()
         super.onDetachedFromWindow()

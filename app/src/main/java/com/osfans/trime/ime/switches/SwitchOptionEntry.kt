@@ -21,6 +21,7 @@ sealed class SwitchOptionEntry(
             AppUpdate,
             Keyboard,
             ThemeList,
+            VoiceInput,
         }
     }
 
