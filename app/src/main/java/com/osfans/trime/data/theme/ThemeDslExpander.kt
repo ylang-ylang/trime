@@ -181,7 +181,9 @@ object ThemeDslExpander {
             }
             val nextBase = when (val existing = patched[segment]?.untagged) {
                 null -> yamlMapOf(emptyMap())
+
                 is YamlMap -> existing
+
                 else -> throw UnsupportedDsl(
                     "cannot apply patch path '$fullKey': '$segment' is not a mapping",
                 )
