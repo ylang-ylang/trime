@@ -6,7 +6,6 @@
 package com.osfans.trime.core.data
 
 import android.content.res.AssetManager
-import android.os.Build
 import com.osfans.trime.TrimeApplication
 import com.osfans.trime.util.FileUtils
 import com.osfans.trime.util.appContext
@@ -18,6 +17,7 @@ import kotlin.concurrent.withLock
 
 object DataManager {
     private const val DATA_CHECKSUMS_NAME = "checksums.json"
+    private const val LOCAL_CHECKSUMS_NAME = ".checksums.json"
 
     private val lock = ReentrantLock()
 
@@ -26,16 +26,6 @@ object DataManager {
     private fun deserializeDataChecksums(raw: String): DataChecksums = json.decodeFromString<DataChecksums>(raw)
 
     private fun serializeDataChecksums(checksums: DataChecksums): String = json.encodeToString(checksums)
-
-    // If Android version supports direct boot, we put the hierarchy in device encrypted storage
-    // instead of credential encrypted storage so that data can be accessed before user unlock
-    private val dataDir: File =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            Timber.d("Using device protected storage")
-            appContext.createDeviceProtectedStorageContext().dataDir
-        } else {
-            File(appContext.applicationInfo.dataDir)
-        }
 
     private fun AssetManager.dataChecksums(): DataChecksums = open(DATA_CHECKSUMS_NAME)
         .bufferedReader()
@@ -68,7 +58,9 @@ object DataManager {
     }
 
     fun sync(): Boolean = lock.withLock {
-        val destChecksumsFile = File(dataDir, DATA_CHECKSUMS_NAME)
+        // Co-locate checksums with the active externalFilesDir so Direct Boot (DE)
+        // and unlocked (CE) storage tracks its own synced state independently.
+        val destChecksumsFile = File(externalFilesDir, LOCAL_CHECKSUMS_NAME)
         val oldChecksums =
             destChecksumsFile
                 .runCatching { deserializeDataChecksums(bufferedReader().use { it.readText() }) }
@@ -94,6 +86,9 @@ object DataManager {
             }
         }
 
+        purgeStaleThemeCaches(stagingDir, diffs.map { it.path })
+
+        destChecksumsFile.parentFile?.mkdirs()
         destChecksumsFile.bufferedWriter().use {
             it.write(serializeDataChecksums(newChecksums))
         }
@@ -112,4 +107,35 @@ object DataManager {
     }
 
     private fun removePath(path: String) = FileUtils.delete(externalFilesDir.resolve(path))
+}
+
+internal fun extractAffectedThemeIds(paths: Iterable<String>): Set<String> = buildSet {
+    for (rawPath in paths) {
+        val fileName = rawPath.substringAfterLast('/')
+        when {
+            fileName.endsWith(".trime.custom.yaml") ->
+                add(fileName.removeSuffix(".custom.yaml"))
+
+            fileName.endsWith(".trime.yaml") ->
+                add(fileName.removeSuffix(".yaml"))
+
+            fileName == "trime.custom.yaml" || fileName == "trime.yaml" ->
+                add("trime")
+        }
+    }
+}
+
+internal fun purgeStaleThemeCaches(
+    targetStagingDir: File,
+    changedPaths: Iterable<String>,
+): List<File> {
+    val purged = mutableListOf<File>()
+    for (themeId in extractAffectedThemeIds(changedPaths)) {
+        val cacheFile = File(targetStagingDir, "$themeId.yaml")
+        if (cacheFile.isFile && cacheFile.delete()) {
+            Timber.i("Purged stale deployed theme cache: %s", cacheFile.absolutePath)
+            purged += cacheFile
+        }
+    }
+    return purged
 }

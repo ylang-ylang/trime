@@ -8,6 +8,8 @@ package com.osfans.trime.core.data
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.io.IOException
+import kotlin.coroutines.cancellation.CancellationException
 
 @Serializable
 data class UpdateManifest(
@@ -43,6 +45,10 @@ data class GitHubReleaseDto(
 
 object AppUpdateProtocol {
     const val MANIFEST_ASSET_NAME = "update-manifest.json"
+    const val LATEST_MANIFEST_URL =
+        "https://github.com/ylang-ylang/trime/releases/latest/download/$MANIFEST_ASSET_NAME"
+    const val LATEST_RELEASE_API_URL =
+        "https://api.github.com/repos/ylang-ylang/trime/releases/latest"
     private const val PREFERRED_ABI = "arm64-v8a"
     private val VERSION_NUMBER_REGEX = Regex("\\d+")
 
@@ -55,6 +61,47 @@ object AppUpdateProtocol {
     fun parseRelease(rawJson: String): GitHubReleaseDto = json.decodeFromString<GitHubReleaseDto>(rawJson)
 
     fun parseManifest(rawJson: String): UpdateManifest = json.decodeFromString<UpdateManifest>(rawJson)
+
+    /**
+     * Resolves the latest [UpdateManifest], preferring the direct release download URL
+     * (which avoids GitHub REST API's 60 req/hr unauthenticated rate limit) and falling
+     * back to the GitHub Releases API only when direct retrieval fails.
+     */
+    fun resolveLatestManifest(
+        fetchText: (url: String, accept: String?) -> String,
+        directManifestUrl: String = LATEST_MANIFEST_URL,
+        releaseApiUrl: String = LATEST_RELEASE_API_URL,
+        noApkAssetMessage: String = "No installable APK found in latest release",
+        onDirectFailure: ((Throwable) -> Unit)? = null,
+    ): UpdateManifest {
+        val directResult =
+            runCatching {
+                val manifestJson = fetchText(directManifestUrl, null)
+                parseManifest(manifestJson).also { parsed ->
+                    if (buildDownloadCandidates(parsed).isEmpty()) {
+                        throw IOException(noApkAssetMessage)
+                    }
+                }
+            }
+        directResult.exceptionOrNull()?.let { e ->
+            if (e is CancellationException) throw e
+            onDirectFailure?.invoke(e)
+        }
+        directResult.getOrNull()?.let { return it }
+
+        val releaseJson =
+            fetchText(
+                releaseApiUrl,
+                "application/vnd.github+json",
+            )
+        val release = parseRelease(releaseJson)
+        return findManifestAsset(release)?.let { asset ->
+            val manifestJson = fetchText(asset.browserDownloadUrl, null)
+            parseManifest(manifestJson)
+        }
+            ?: fallbackManifestFromRelease(release)
+            ?: throw IOException(noApkAssetMessage)
+    }
 
     fun findManifestAsset(release: GitHubReleaseDto): GitHubAssetDto? = release.assets.firstOrNull { it.name == MANIFEST_ASSET_NAME }
 

@@ -5,7 +5,7 @@
 # Trime custom style settings
 # encoding: utf-8
 
-config_version: "3.0"
+config_version: "3.1"
 name: 标准          #方案名称
 author: 风花絮        #作者信息
 

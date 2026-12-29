@@ -29,10 +29,12 @@ import java.util.IdentityHashMap
  * - `__include: /local/path` and `__include: file[.yaml]:/path`, where a
  *   trailing `?` marks an optional reference;
  * - sibling keys overriding the included node;
- * - `__patch: /path` and `__patch: { key: value }`.
+ * - `__patch: /path` and `__patch: { key: value }`, including slash-separated
+ *   map paths such as `style/keyboard_height` and
+ *   `preset_color_schemes/default/dark_scheme`.
  *
- * Anything beyond this subset (include lists, `/+` and `/=` path operators,
- * nested patch paths, `__merge`, ...) raises [UnsupportedDsl] so callers can
+ * Anything beyond this subset (include lists, `/+`, `/=`, and `@...` list
+ * position operators, `__merge`, ...) raises [UnsupportedDsl] so callers can
  * fall back to the librime deployment path instead of guessing semantics.
  *
  * Fidelity notes, all mirroring librime's config compiler:
@@ -78,6 +80,7 @@ object ThemeDslExpander {
             node: YamlNode,
             resourceId: String,
             root: YamlNode,
+            allowPatchKeys: Boolean = false,
         ): YamlNode = when (val self = node.untagged) {
             // A tag wrapper never reaches this point: `untagged` strips it. The
             // branch is here to keep the sealed hierarchy exhaustive.
@@ -88,7 +91,12 @@ object ThemeDslExpander {
                     yamlListOf(*self.items.map { expandNode(it, resourceId, root) }.toTypedArray())
                 }
 
-            is YamlMap -> expanded.getOrPut(self) { expandMapping(self, resourceId, root) }
+            is YamlMap ->
+                if (allowPatchKeys) {
+                    expandMapping(self, resourceId, root, allowPatchKeys = true)
+                } else {
+                    expanded.getOrPut(self) { expandMapping(self, resourceId, root) }
+                }
 
             else -> self
         }
@@ -97,16 +105,21 @@ object ThemeDslExpander {
             map: YamlMap,
             resourceId: String,
             root: YamlNode,
+            allowPatchKeys: Boolean = false,
         ): YamlNode {
             val entries = map.pairs
             val include = entries[INCLUDE]
             val patch = entries[PATCH]
             val overrides = entries.filterKeys { it != INCLUDE && it != PATCH }
-            overrides.keys.forEach(::checkPlainKey)
+            if (allowPatchKeys) {
+                overrides.keys.forEach(::parsePatchPath)
+            } else {
+                overrides.keys.forEach(::checkPlainKey)
+            }
 
             var result: YamlNode = yamlMapOf(overrides.mapValues { expandNode(it.value, resourceId, root) })
             if (include != null) {
-                val included = reference(include, resourceId, root)
+                val included = reference(include, resourceId, root, allowPatchKeys)
                 if (included != null) {
                     result = when {
                         overrides.isEmpty() -> included
@@ -128,26 +141,52 @@ object ThemeDslExpander {
             resourceId: String,
             root: YamlNode,
         ): YamlNode {
-            val patchMap = when (val self = patch.untagged) {
-                is YamlMap -> self
+            val (patchMap, alreadyExpanded) = when (val self = patch.untagged) {
+                is YamlMap -> self to false
 
                 is YamlScalar -> {
                     // A reference, usually `__patch: <id>.custom:/patch?`; absent means
                     // "no such patch", which librime tolerates for optional references.
-                    val target = reference(self, resourceId, root) ?: return base
-                    target as? YamlMap
+                    val target = reference(self, resourceId, root, allowPatchKeys = true) ?: return base
+                    val targetMap = target as? YamlMap
                         ?: throw UnsupportedDsl("'$PATCH' target is not a mapping")
+                    targetMap to true
                 }
 
                 else -> throw UnsupportedDsl("unsupported '$PATCH' value")
             }
             val baseMap = base as? YamlMap
                 ?: throw UnsupportedDsl("cannot '$PATCH' a non-mapping node")
-            val patched = LinkedHashMap(baseMap.pairs)
+            var current = baseMap
             patchMap.pairs.forEach { (key, value) ->
-                checkPlainKey(key)
-                patched[key] = expandNode(value, resourceId, root)
+                val segments = parsePatchPath(key)
+                val expandedValue = if (alreadyExpanded) value else expandNode(value, resourceId, root)
+                current = applyPatchPath(current, key, segments, 0, expandedValue)
             }
+            return current
+        }
+
+        private fun applyPatchPath(
+            map: YamlMap,
+            fullKey: String,
+            segments: List<String>,
+            index: Int,
+            value: YamlNode,
+        ): YamlMap {
+            val segment = segments[index]
+            val patched = LinkedHashMap(map.pairs)
+            if (index == segments.lastIndex) {
+                patched[segment] = value
+                return yamlMapOf(patched)
+            }
+            val nextBase = when (val existing = patched[segment]?.untagged) {
+                null -> yamlMapOf(emptyMap())
+                is YamlMap -> existing
+                else -> throw UnsupportedDsl(
+                    "cannot apply patch path '$fullKey': '$segment' is not a mapping",
+                )
+            }
+            patched[segment] = applyPatchPath(nextBase, fullKey, segments, index + 1, value)
             return yamlMapOf(patched)
         }
 
@@ -184,6 +223,7 @@ object ThemeDslExpander {
             value: YamlNode,
             resourceId: String,
             root: YamlNode,
+            allowPatchKeys: Boolean = false,
         ): YamlNode? {
             val raw = value.string
                 ?: throw UnsupportedDsl("'$INCLUDE'/'$PATCH' expects a path")
@@ -214,7 +254,7 @@ object ThemeDslExpander {
                         throw UnresolvedReference("'$key' not found")
                     }
                 val fileId = if (sameResource) resourceId else targetResource
-                return expandNode(target, fileId, fileRoot)
+                return expandNode(target, fileId, fileRoot, allowPatchKeys)
             } finally {
                 expanding.remove(key)
             }
@@ -231,8 +271,32 @@ object ThemeDslExpander {
     }
 
     /**
+     * Parses a `__patch` key into plain mapping path segments (`a/b/c`).
+     * Directives (`__*`), list position operators (`@...`), append/replace
+     * operators (`+`/`=`), and empty segments remain outside the supported
+     * subset and fail fast with [UnsupportedDsl].
+     */
+    private fun parsePatchPath(key: String): List<String> {
+        if (key.isEmpty()) {
+            throw UnsupportedDsl("unsupported empty patch path")
+        }
+        val segments = key.split('/')
+        segments.forEach { segment ->
+            if (segment.isEmpty() ||
+                segment.startsWith("__") ||
+                segment.startsWith("@") ||
+                segment.endsWith("+") ||
+                segment.endsWith("=")
+            ) {
+                throw UnsupportedDsl("unsupported patch path '$key'")
+            }
+        }
+        return segments
+    }
+
+    /**
      * Paths and operators such as `a/b`, `key/+` or `key/=` carry patch
-     * semantics outside the supported subset.
+     * semantics outside plain mapping keys.
      */
     private fun checkPlainKey(key: String) {
         if (key.startsWith("__") && key != INCLUDE && key != PATCH) {

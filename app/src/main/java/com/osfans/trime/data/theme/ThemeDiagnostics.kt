@@ -29,7 +29,7 @@ import timber.log.Timber
  */
 object ThemeDiagnostics {
     /** Theme format version this build understands (theme `config_version`). */
-    const val SUPPORTED_CONFIG_VERSION = "3.0"
+    const val SUPPORTED_CONFIG_VERSION = "3.1"
 
     /** Where a finding comes from; also its stable identity in tests. */
     enum class Code {

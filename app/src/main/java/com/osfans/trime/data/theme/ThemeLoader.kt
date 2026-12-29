@@ -281,9 +281,10 @@ object ThemeLoader {
 
     /** Loads the theme from its librime-deployed artifact. */
     private fun loadDeployedTheme(themeId: String): ThemeLoadResult {
+        val configFileName = if (themeId.endsWith(".yaml")) themeId else "$themeId.yaml"
         // Returns false when the artifact is already up to date (mtime cache), which is fine.
-        if (!Rime.deployRimeConfigFile(themeId, CONFIG_VERSION_KEY)) {
-            Timber.w("Failed to deploy theme config file '$themeId.yaml'")
+        if (!Rime.deployRimeConfigFile(configFileName, CONFIG_VERSION_KEY)) {
+            Timber.w("Failed to deploy theme config file '$configFileName'")
         }
 
         val path = DataManager.resolveDeployedResourcePath(themeId)

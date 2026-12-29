@@ -112,7 +112,6 @@ class AlwaysUi(
             lParams(matchConstraints, matchParent) {
                 after(leftMostButton)
                 before(rightMostButton)
-                endOfParent()
                 centerVertically()
             },
         )

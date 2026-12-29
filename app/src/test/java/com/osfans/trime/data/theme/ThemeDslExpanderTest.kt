@@ -205,6 +205,57 @@ class ThemeDslExpanderTest :
                 )
                 expanded.pairs!!["letter"]!!.mapping!!.pairs["name"]!!.string shouldBe "patched"
             }
+
+            Then("slash-separated map paths update nested entries and create missing intermediate maps") {
+                val resources = mapOf(
+                    "theme.custom" to """
+                        patch:
+                          style/keyboard_height: 275
+                          preset_color_schemes/default/dark_scheme: dark_modern
+                          preset_color_schemes/dark_modern:
+                            name: dark
+                          new_section/deep/flag: true
+                    """.trimIndent(),
+                )
+                val expanded = expand(
+                    """
+                    style:
+                      keyboard_height: 250
+                      key_height: 48
+                    preset_color_schemes:
+                      default:
+                        name: light
+                        dark_scheme: steam
+                    __patch: "theme.custom:/patch?"
+                    """.trimIndent(),
+                    resources = resources,
+                )
+                val style = expanded.pairs!!["style"]!!.mapping!!.pairs
+                style["keyboard_height"]!!.string shouldBe "275"
+                style["key_height"]!!.string shouldBe "48"
+                val schemes = expanded.pairs!!["preset_color_schemes"]!!.mapping!!.pairs
+                schemes["default"]!!.mapping!!.pairs["dark_scheme"]!!.string shouldBe "dark_modern"
+                schemes["default"]!!.mapping!!.pairs["name"]!!.string shouldBe "light"
+                schemes["dark_modern"]!!.mapping!!.pairs["name"]!!.string shouldBe "dark"
+                val deep = expanded.pairs!!["new_section"]!!.mapping!!.pairs["deep"]!!.mapping!!
+                deep.pairs["flag"]!!.string shouldBe "true"
+            }
+
+            Then("unsupported slash-path operators and non-mapping traversals fail fast") {
+                listOf(
+                    "a: {list: [1], __patch: {'list/@next': 2}}",
+                    "a: {list: [1], __patch: {'list/@before 0': 2}}",
+                    "a: {list: [1], __patch: {'list/+': [2]}}",
+                    "a: {style: {k: 1}, __patch: {'style/k/=': 2}}",
+                    "a: {style: {k: 1}, __patch: {'/style/k': 2}}",
+                    "a: {style: {k: 1}, __patch: {'style//k': 2}}",
+                    "a: {style: {k: 1}, __patch: {'style/': 2}}",
+                    "a: {list: [1], __patch: {'list/0': 2}}",
+                    "a: {scalar: 1, __patch: {'scalar/nested': 2}}",
+                ).forEach { yaml ->
+                    shouldThrow<ThemeDslExpander.UnsupportedDsl> { expand(yaml) }
+                }
+            }
         }
 
         Given("a theme with nested directives") {

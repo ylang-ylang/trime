@@ -11,6 +11,8 @@ import io.kotest.core.spec.style.BehaviorSpec
 import io.kotest.matchers.maps.shouldContainKey
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
+import io.kotest.matchers.types.shouldBeInstanceOf
+import java.io.File
 
 /**
  * Golden tests for the shipped themes: parse + decode, key fields compared against the
@@ -160,6 +162,52 @@ class ThemeGoldenTest :
                 Then("the pure __include 'scj6' keyboard equals cangjie5") {
                     theme.presetKeyboards.getValue("scj6") shouldBe
                         theme.presetKeyboards.getValue("cangjie5")
+                }
+            }
+        }
+
+        Given("tongwenfeng.trime.yaml patched with wanxiang-overlay tongwenfeng.trime.custom.yaml") {
+            val baseFile = File("src/main/assets/shared/tongwenfeng.trime.yaml")
+            val customFile = File("data/wanxiang-overlay/tongwenfeng.trime.custom.yaml")
+            val sources =
+                ThemeLoader.SourceLoader { id ->
+                    when (id) {
+                        "tongwenfeng.trime" -> baseFile
+                        "tongwenfeng.trime.custom" -> customFile
+                        else -> null
+                    }
+                }
+
+            When("loaded end-to-end through ThemeLoader.loadFromSource") {
+                val result = ThemeLoader.loadFromSource("tongwenfeng.trime", sources = sources)
+
+                Then("source expansion succeeds without falling back to librime") {
+                    result.shouldBeInstanceOf<ThemeLoader.ThemeLoadResult.Success>()
+                }
+
+                Then("the toolbar contains the voice_input button with Voice_settings long press") {
+                    val theme = result.shouldBeInstanceOf<ThemeLoader.ThemeLoadResult.Success>().theme
+                    val voiceButton = theme.toolBar.buttons.firstOrNull { it.action == "voice_input" }
+                    voiceButton shouldNotBe null
+                    voiceButton!!.action shouldBe "voice_input"
+                    voiceButton.longPressAction shouldBe "Voice_settings"
+                    voiceButton.foreground.style shouldBe "ic@microphone"
+                    theme.presetKeys shouldContainKey "voice_input"
+                    theme.presetKeys shouldContainKey "Voice_settings"
+                }
+
+                Then("slash-path custom patches override style and color schemes") {
+                    val theme = result.shouldBeInstanceOf<ThemeLoader.ThemeLoadResult.Success>().theme
+                    theme.style.keyboardHeight shouldBe 275
+                    theme.style.keyboardHeightLand shouldBe 215
+                    theme.style.keyHeight shouldBe 54
+                    theme.style.verticalGap shouldBe 10
+                    theme.style.candidateViewHeight shouldBe 36
+                    theme.style.candidateTextSize shouldBe 20f
+                    theme.style.keyTextSize shouldBe 25f
+                    theme.presetColorSchemes.getValue("default")["dark_scheme"] shouldBe "dark_modern"
+                    theme.presetColorSchemes shouldContainKey "dark_modern"
+                    theme.presetColorSchemes.getValue("dark_modern")["name"] shouldBe "暗夜标准"
                 }
             }
         }

@@ -8,6 +8,7 @@ package com.osfans.trime.core.data
 import io.kotest.core.spec.style.BehaviorSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
+import java.io.IOException
 
 class AppUpdateManagerTest :
     BehaviorSpec({
@@ -109,6 +110,127 @@ class AppUpdateManagerTest :
                     AppUpdateProtocol.isChecksumMatch("deadbeef", expected) shouldBe false
                     AppUpdateProtocol.isChecksumMatch(expected, "") shouldBe false
                     AppUpdateProtocol.isChecksumMatch(expected, "short") shouldBe false
+                }
+            }
+        }
+
+        Given("manifest resolution with direct download URL first and GitHub API fallback") {
+            val manifestJson =
+                """
+                {
+                  "versionCode": 20261110,
+                  "versionName": "3.3.13-ylang.9",
+                  "apkName": "com.osfans.trime.ylang-3.3.13-ylang.9-arm64-v8a-release-signed.apk",
+                  "apkUrl": "https://github.com/ylang-ylang/trime/releases/download/v3.3.13-ylang.9/app.apk",
+                  "mirrorUrls": [],
+                  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                  "size": 34800000,
+                  "notes": "Direct manifest"
+                }
+                """.trimIndent()
+            val releaseJsonWithManifest =
+                """
+                {
+                  "tag_name": "v3.3.13-ylang.9",
+                  "assets": [
+                    {
+                      "name": "update-manifest.json",
+                      "size": 500,
+                      "browser_download_url": "https://github.com/ylang-ylang/trime/releases/download/v3.3.13-ylang.9/update-manifest.json"
+                    }
+                  ]
+                }
+                """.trimIndent()
+            val releaseJsonWithoutManifest =
+                """
+                {
+                  "tag_name": "v3.3.13-ylang.9",
+                  "body": "API fallback release",
+                  "assets": [
+                    {
+                      "name": "com.osfans.trime.ylang-3.3.13-ylang.9-arm64-v8a-release-signed.apk",
+                      "size": 34800000,
+                      "browser_download_url": "https://github.com/ylang-ylang/trime/releases/download/v3.3.13-ylang.9/app.apk",
+                      "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    }
+                  ]
+                }
+                """.trimIndent()
+
+            When("direct manifest fetch succeeds") {
+                val requestedUrls = mutableListOf<String>()
+                val manifest =
+                    AppUpdateProtocol.resolveLatestManifest(
+                        fetchText = { url, _ ->
+                            requestedUrls += url
+                            when (url) {
+                                AppUpdateProtocol.LATEST_MANIFEST_URL -> manifestJson
+                                else -> error("Unexpected fallback URL: $url")
+                            }
+                        },
+                    )
+
+                Then("it returns the manifest without calling the GitHub Releases API") {
+                    requestedUrls shouldBe listOf(AppUpdateProtocol.LATEST_MANIFEST_URL)
+                    manifest.versionCode shouldBe 20261110
+                    manifest.versionName shouldBe "3.3.13-ylang.9"
+                }
+            }
+
+            When("direct manifest fetch fails with HTTP error") {
+                val manifestAssetUrl =
+                    "https://github.com/ylang-ylang/trime/releases/download/v3.3.13-ylang.9/update-manifest.json"
+                val requestedUrls = mutableListOf<String>()
+                var directFailure: Throwable? = null
+                val manifest =
+                    AppUpdateProtocol.resolveLatestManifest(
+                        fetchText = { url, _ ->
+                            requestedUrls += url
+                            when (url) {
+                                AppUpdateProtocol.LATEST_MANIFEST_URL -> throw IOException("HTTP 404")
+                                AppUpdateProtocol.LATEST_RELEASE_API_URL -> releaseJsonWithManifest
+                                manifestAssetUrl -> manifestJson
+                                else -> error("Unexpected URL: $url")
+                            }
+                        },
+                        onDirectFailure = { directFailure = it },
+                    )
+
+                Then("it falls back to the GitHub Releases API and fetches the manifest asset") {
+                    directFailure shouldNotBe null
+                    requestedUrls shouldBe
+                        listOf(
+                            AppUpdateProtocol.LATEST_MANIFEST_URL,
+                            AppUpdateProtocol.LATEST_RELEASE_API_URL,
+                            manifestAssetUrl,
+                        )
+                    manifest.versionCode shouldBe 20261110
+                    manifest.versionName shouldBe "3.3.13-ylang.9"
+                }
+            }
+
+            When("direct manifest fetch returns invalid JSON and the API release has no manifest asset") {
+                val requestedUrls = mutableListOf<String>()
+                val manifest =
+                    AppUpdateProtocol.resolveLatestManifest(
+                        fetchText = { url, _ ->
+                            requestedUrls += url
+                            when (url) {
+                                AppUpdateProtocol.LATEST_MANIFEST_URL -> "<html>not json</html>"
+                                AppUpdateProtocol.LATEST_RELEASE_API_URL -> releaseJsonWithoutManifest
+                                else -> error("Unexpected URL: $url")
+                            }
+                        },
+                    )
+
+                Then("it falls back to the GitHub Releases API APK asset metadata") {
+                    requestedUrls shouldBe
+                        listOf(
+                            AppUpdateProtocol.LATEST_MANIFEST_URL,
+                            AppUpdateProtocol.LATEST_RELEASE_API_URL,
+                        )
+                    manifest.versionName shouldBe "3.3.13-ylang.9"
+                    manifest.notes shouldBe "API fallback release"
                 }
             }
         }

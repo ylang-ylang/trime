@@ -108,9 +108,7 @@ object AppUpdateUiHelper {
                         }
 
                         is AppUpdateManager.State.Failed -> {
-                            activity.toast(
-                                activity.getString(R.string.app_update_failed_summary, result.reason),
-                            )
+                            showUpdateFailedDialog(activity, result.reason)
                         }
 
                         else -> {}
@@ -154,6 +152,21 @@ object AppUpdateUiHelper {
 
         is AppUpdateManager.State.Failed ->
             context.getString(R.string.app_update_failed_summary, state.reason)
+    }
+
+    private fun showUpdateFailedDialog(
+        activity: AppCompatActivity,
+        reason: String,
+    ) {
+        if (!activity.isDialogHostAlive()) return
+        AlertDialog
+            .Builder(activity)
+            .setTitle(R.string.app_update_failed_dialog_title)
+            .setMessage(activity.getString(R.string.app_update_failed_dialog_message, reason))
+            .setPositiveButton(R.string.app_update_retry_action) { _, _ ->
+                checkAndPromptUpdate(activity)
+            }.setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun showUpdateAvailableDialog(

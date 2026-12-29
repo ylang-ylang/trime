@@ -39,8 +39,6 @@ import java.util.Locale
 import kotlin.coroutines.coroutineContext
 
 object AppUpdateManager {
-    private const val LATEST_RELEASE_API_URL =
-        "https://api.github.com/repos/ylang-ylang/trime/releases/latest"
     private const val UPDATES_DIR_NAME = "updates"
     private const val APK_FILE_NAME = "trime-update.apk"
     private const val TEMP_FILE_NAME = "$APK_FILE_NAME.tmp"
@@ -119,19 +117,17 @@ object AppUpdateManager {
         _state.value = State.Checking
         val result =
             runCatching {
-                val releaseJson =
-                    fetchText(
-                        url = LATEST_RELEASE_API_URL,
-                        accept = "application/vnd.github+json",
-                    )
-                val release = AppUpdateProtocol.parseRelease(releaseJson)
                 val manifest =
-                    AppUpdateProtocol.findManifestAsset(release)?.let { asset ->
-                        val manifestJson = fetchText(asset.browserDownloadUrl)
-                        AppUpdateProtocol.parseManifest(manifestJson)
-                    }
-                        ?: AppUpdateProtocol.fallbackManifestFromRelease(release)
-                        ?: throw IOException(appContext.getString(R.string.app_update_no_apk_asset))
+                    AppUpdateProtocol.resolveLatestManifest(
+                        fetchText = { url, accept -> fetchText(url, accept) },
+                        noApkAssetMessage = appContext.getString(R.string.app_update_no_apk_asset),
+                        onDirectFailure = { e ->
+                            Timber.w(
+                                e,
+                                "Direct update manifest fetch failed, falling back to GitHub Releases API",
+                            )
+                        },
+                    )
 
                 val isNewer =
                     AppUpdateProtocol.isNewerVersion(

@@ -61,9 +61,9 @@ class SwitchOptionWindow(di: DI) :
                 SwitchOptionEntry.Static.Type.SchemaList,
             ),
             SwitchOptionEntry.Static(
-                context.getString(R.string.update_config),
-                R.drawable.ic_baseline_sync_24,
-                SwitchOptionEntry.Static.Type.UpdateConfig,
+                context.getString(R.string.voice_input),
+                R.drawable.ic_baseline_mic_24,
+                SwitchOptionEntry.Static.Type.VoiceInput,
             ),
             SwitchOptionEntry.Static(
                 context.getString(R.string.app_update_short),
@@ -71,14 +71,14 @@ class SwitchOptionWindow(di: DI) :
                 SwitchOptionEntry.Static.Type.AppUpdate,
             ),
             SwitchOptionEntry.Static(
+                context.getString(R.string.update_config),
+                R.drawable.ic_baseline_sync_24,
+                SwitchOptionEntry.Static.Type.UpdateConfig,
+            ),
+            SwitchOptionEntry.Static(
                 context.getString(R.string.virtual_keyboard),
                 R.drawable.ic_baseline_keyboard_24,
                 SwitchOptionEntry.Static.Type.Keyboard,
-            ),
-            SwitchOptionEntry.Static(
-                context.getString(R.string.voice_input),
-                R.drawable.ic_baseline_mic_24,
-                SwitchOptionEntry.Static.Type.VoiceInput,
             ),
         )
     }
@@ -237,6 +237,7 @@ class SwitchOptionWindow(di: DI) :
     override fun onCreateBarView() = barExternalView
 
     override fun onAttached() {
+        adapter.submitList(staticEntries.toList())
         rime.launchOnReady { api ->
             val data = api.currentSchema().switches
             service.lifecycleScope.launch {

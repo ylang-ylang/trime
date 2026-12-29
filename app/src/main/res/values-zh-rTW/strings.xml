@@ -284,6 +284,9 @@
     <string name="app_update_downloading_summary">正在下載 %1$s… %2$d%%（%3$s / %4$s MB）</string>
     <string name="app_update_ready_summary">%1$s 已校驗完成 · 點擊立即安裝</string>
     <string name="app_update_failed_summary">更新失敗：%1$s · 點擊重試</string>
+    <string name="app_update_failed_dialog_title">檢查更新失敗</string>
+    <string name="app_update_failed_dialog_message">檢查更新失敗：\n%1$s</string>
+    <string name="app_update_retry_action">重試</string>
     <string name="app_update_failed_generic">網路異常</string>
     <string name="app_update_no_apk_asset">最新 Release 未找到可安裝的 APK</string>
     <string name="app_update_cancel_download_message">正在下載應用程式更新，是否取消下載？</string>

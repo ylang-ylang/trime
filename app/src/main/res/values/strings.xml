@@ -284,6 +284,9 @@
     <string name="app_update_downloading_summary">Downloading %1$s… %2$d%% (%3$s / %4$s MB)</string>
     <string name="app_update_ready_summary">%1$s verified and ready · Tap to install</string>
     <string name="app_update_failed_summary">Update failed: %1$s · Tap to retry</string>
+    <string name="app_update_failed_dialog_title">Update Check Failed</string>
+    <string name="app_update_failed_dialog_message">Failed to check for updates:\n%1$s</string>
+    <string name="app_update_retry_action">Retry</string>
     <string name="app_update_failed_generic">Network error</string>
     <string name="app_update_no_apk_asset">No installable APK found in latest release</string>
     <string name="app_update_cancel_download_message">App update is downloading. Cancel it?</string>
