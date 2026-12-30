@@ -229,6 +229,7 @@ export async function verifyGithubManifest({
 export function publishGithubRelease({
   githubRepo = DEFAULT_GITHUB_REPO,
   tag,
+  targetCommitish = "",
   releaseName,
   notes = "",
   apkPath,
@@ -240,6 +241,7 @@ export function publishGithubRelease({
 } = {}) {
   const cleanRepo = String(githubRepo || "").trim().replace(/^\/+|\/+$/g, "");
   const cleanTag = String(tag || "").trim();
+  const cleanTarget = String(targetCommitish || "").trim();
   const effectiveTitle = releaseName || cleanTag;
 
   let releaseExists = false;
@@ -256,22 +258,36 @@ export function publishGithubRelease({
   // Strictly upload APK first so update-manifest.json never references a missing APK.
   if (releaseExists) {
     logger?.log?.(`[publish] Updating existing GitHub release ${cleanTag} on ${cleanRepo}`);
-    execFileSyncImpl(
-      ghBin,
-      [
-        "release",
-        "edit",
-        cleanTag,
-        "--repo",
-        cleanRepo,
-        "--title",
-        effectiveTitle,
-        "--notes",
-        notes || "",
-        "--latest",
-      ],
-      { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" },
-    );
+    try {
+      const releaseJson = execFileSyncImpl(
+        ghBin,
+        ["api", `repos/${cleanRepo}/releases/tags/${encodeURIComponent(cleanTag)}`],
+        { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" },
+      );
+      const parsed = releaseJson ? JSON.parse(releaseJson) : null;
+      if (parsed?.id) {
+        execFileSyncImpl(
+          ghBin,
+          [
+            "api",
+            "--method",
+            "PATCH",
+            `repos/${cleanRepo}/releases/${parsed.id}`,
+            "-f",
+            `name=${effectiveTitle}`,
+            "-f",
+            `body=${notes || ""}`,
+            "-f",
+            "make_latest=true",
+          ],
+          { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" },
+        );
+      }
+    } catch (err) {
+      logger?.log?.(
+        `[publish] Warning: could not update GitHub release metadata (${err?.message || err}); continuing asset upload`,
+      );
+    }
     execFileSyncImpl(
       ghBin,
       ["release", "upload", cleanTag, apkPath, "--repo", cleanRepo, "--clobber"],
@@ -279,23 +295,22 @@ export function publishGithubRelease({
     );
   } else {
     logger?.log?.(`[publish] Creating GitHub release ${cleanTag} on ${cleanRepo}`);
-    execFileSyncImpl(
-      ghBin,
-      [
-        "release",
-        "create",
-        cleanTag,
-        apkPath,
-        "--repo",
-        cleanRepo,
-        "--title",
-        effectiveTitle,
-        "--notes",
-        notes || "",
-        "--latest",
-      ],
-      { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" },
-    );
+    const createArgs = [
+      "release",
+      "create",
+      cleanTag,
+      apkPath,
+      "--repo",
+      cleanRepo,
+      "--title",
+      effectiveTitle,
+      "--notes",
+      notes || "",
+    ];
+    if (cleanTarget) {
+      createArgs.push("--target", cleanTarget);
+    }
+    execFileSyncImpl(ghBin, createArgs, { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
   }
 
   // Ensure the uploaded manifest asset filename matches manifestName exactly.
@@ -328,6 +343,7 @@ export function publishGithubRelease({
 
 export async function publishTrimeRelease({
   tag,
+  targetCommitish = "",
   apkPath,
   versionCode,
   versionName,
@@ -419,6 +435,7 @@ export async function publishTrimeRelease({
       githubResult = publishGithubRelease({
         githubRepo,
         tag: cleanTag,
+        targetCommitish,
         releaseName: effectiveReleaseName,
         notes,
         apkPath,
@@ -501,6 +518,7 @@ export async function publishTrimeRelease({
 export function parseArgs(argv = process.argv.slice(2)) {
   const opts = {
     tag: "",
+    targetCommitish: "",
     apkPath: "",
     versionCode: 0,
     versionName: "",
@@ -533,6 +551,10 @@ export function parseArgs(argv = process.argv.slice(2)) {
     switch (arg) {
       case "--tag":
         opts.tag = next();
+        break;
+      case "--target":
+      case "--target-commitish":
+        opts.targetCommitish = next();
         break;
       case "--apk":
         opts.apkPath = next();
