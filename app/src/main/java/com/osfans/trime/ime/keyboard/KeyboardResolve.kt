@@ -80,3 +80,24 @@ internal fun scaleKeyboardHeight(
         )
     return (basePx * clamped / 100f).roundToInt().coerceAtLeast(1)
 }
+
+/**
+ * Full-width CJK comma (`，`) and ideographic period (`。`) carry left-aligned
+ * ink inside a full-width advance box; detect them so [KeyView] can center
+ * their ink visually under top superscripts.
+ */
+internal fun needsVisualHorizontalCentering(label: String): Boolean = label.length == 1 && (label[0] == '\uFF0C' || label[0] == '\u3002')
+
+/**
+ * Returns the horizontal draw offset needed to place a glyph's ink center at
+ * the key's center when drawn with [android.graphics.Paint.Align.CENTER].
+ */
+internal fun visualCenterOffsetX(
+    advance: Float,
+    boundsLeft: Int,
+    boundsRight: Int,
+): Float = if (boundsRight > boundsLeft) {
+    advance / 2f - (boundsLeft + boundsRight) / 2f
+} else {
+    0f
+}

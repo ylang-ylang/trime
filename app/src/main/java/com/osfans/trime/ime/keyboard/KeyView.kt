@@ -428,18 +428,4 @@ class KeyView(
             }
         }
     }
-
-    companion object {
-        internal fun needsVisualHorizontalCentering(label: String): Boolean = label.length == 1 && (label[0] == '\uFF0C' || label[0] == '\u3002')
-
-        internal fun visualCenterOffsetX(
-            advance: Float,
-            boundsLeft: Int,
-            boundsRight: Int,
-        ): Float = if (boundsRight > boundsLeft) {
-            advance / 2f - (boundsLeft + boundsRight) / 2f
-        } else {
-            0f
-        }
-    }
 }
