@@ -32,9 +32,9 @@ class VoicePermitCacheTest :
         Given("a VoicePermitCache with controllable clock") {
             var nowMs = 1_000_000L
             val cache = VoicePermitCache(clock = { nowMs }, refreshMarginMs = 60_000L)
-            val keyA = VoicePermitCache.Key.from("https://stt.cn.csylang.cn", "token-A", enableRefine = true)
-            val keyB = VoicePermitCache.Key.from("https://stt.cn.csylang.cn", "token-B", enableRefine = true)
-            val keyNoRefine = VoicePermitCache.Key.from("https://stt.cn.csylang.cn", "token-A", enableRefine = false)
+            val keyA = VoicePermitCache.Key.from("https://magi.cn.csylang.cn", "token-A", enableRefine = true)
+            val keyB = VoicePermitCache.Key.from("https://magi.cn.csylang.cn", "token-B", enableRefine = true)
+            val keyNoRefine = VoicePermitCache.Key.from("https://magi.cn.csylang.cn", "token-A", enableRefine = false)
 
             When("caching a reusable 1-hour permit") {
                 cache.put(
@@ -627,6 +627,57 @@ class VoicePermitCacheTest :
 
                         noTokenResult.healthOk shouldBe true
                         noTokenResult.tokenChecked shouldBe false
+                    }
+                } finally {
+                    server.shutdown()
+                }
+            }
+
+            When("running testConnection against Magi /health JSON and /v1/permits") {
+                val server = MockWebServer()
+                val healthMode = AtomicReference("ok")
+                server.dispatcher =
+                    object : Dispatcher() {
+                        override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                            "/health" ->
+                                if (healthMode.get() == "ok") {
+                                    MockResponse()
+                                        .setResponseCode(200)
+                                        .setBody(
+                                            """{"status":"ok","backends":{"vm202-stt":{"status":"up","state":"active","latency_ms":4.53}}}""",
+                                        )
+                                } else {
+                                    MockResponse()
+                                        .setResponseCode(200)
+                                        .setBody("""{"status":"degraded"}""")
+                                }
+
+                            "/v1/permits" ->
+                                MockResponse()
+                                    .setResponseCode(200)
+                                    .setBody("""{"permit":"magi_perm","ttl_ms":3600000,"reusable":true}""")
+
+                            else -> MockResponse().setResponseCode(404)
+                        }
+                    }
+                server.start()
+                try {
+                    val baseUrl = server.url("/").toString().trimEnd('/')
+                    val client = VoiceSttClient(httpClient = OkHttpClient())
+
+                    val okResult = runBlocking { client.testConnection(baseUrl, "magi-token", true) }
+                    healthMode.set("degraded")
+                    val degradedResult = runBlocking { client.testConnection(baseUrl, "magi-token", true) }
+
+                    Then("Magi status=ok passes health+auth with empty codecs and status=degraded fails") {
+                        okResult.healthOk shouldBe true
+                        okResult.codecs shouldBe emptyList()
+                        okResult.tokenChecked shouldBe true
+                        okResult.authOk shouldBe true
+
+                        degradedResult.healthOk shouldBe false
+                        degradedResult.tokenChecked shouldBe false
+                        degradedResult.healthError shouldBe "Server reported status=degraded"
                     }
                 } finally {
                     server.shutdown()

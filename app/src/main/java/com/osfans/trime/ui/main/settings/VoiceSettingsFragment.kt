@@ -139,9 +139,12 @@ class VoiceSettingsFragment : PreferenceDelegateFragment(AppPrefs.defaultInstanc
         val message =
             buildString {
                 if (result.healthOk) {
-                    val codecs =
-                        result.codecs.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "-"
-                    appendLine(getString(R.string.voice_test_health_ok, codecs))
+                    val codecs = result.codecs.filter { it.isNotBlank() }
+                    if (codecs.isNotEmpty()) {
+                        appendLine(getString(R.string.voice_test_health_ok_codecs, codecs.joinToString(", ")))
+                    } else {
+                        appendLine(getString(R.string.voice_test_health_ok))
+                    }
                 } else {
                     appendLine(
                         getString(

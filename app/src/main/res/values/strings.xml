@@ -298,7 +298,7 @@
     <string name="app_update_install_launch_failed">Failed to open system installer</string>
     <string name="voice_input">Voice Input</string>
     <string name="voice_server_url">STT Server URL</string>
-    <string name="voice_server_url_hint">Base URL of raft-stt-sidecar (e.g. https://stt.cn.csylang.cn)</string>
+    <string name="voice_server_url_hint">Base URL of Magi voice service (e.g. https://magi.cn.csylang.cn)</string>
     <string name="voice_api_token">API Token</string>
     <string name="voice_api_token_hint">Bearer token used to request dictation permits. Never shown in plain text.</string>
     <string name="voice_token_not_configured">Not configured</string>
@@ -322,7 +322,8 @@
     <string name="voice_test_connection">Test Connection</string>
     <string name="voice_test_connection_summary">Check server health and verify API token</string>
     <string name="voice_test_connection_testing">Testing connection…</string>
-    <string name="voice_test_health_ok">Health check: OK (codecs: %1$s)</string>
+    <string name="voice_test_health_ok">Health check: OK</string>
+    <string name="voice_test_health_ok_codecs">Health check: OK (codecs: %1$s)</string>
     <string name="voice_test_health_failed">Health check failed: %1$s</string>
     <string name="voice_test_auth_skipped">Auth check: skipped (API token not configured)</string>
     <string name="voice_test_auth_ok">Auth check: OK (reusable permit issued)</string>

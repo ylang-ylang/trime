@@ -65,7 +65,15 @@ class AppPrefs(
     companion object {
         private var defaultInstance: AppPrefs? = null
 
+        fun migrateLegacyVoiceServerUrl(sp: SharedPreferences): Boolean {
+            val saved = runCatching { sp.getString(Voice.SERVER_URL, null) }.getOrNull()
+            if (!VoiceProtocol.isLegacyServerUrl(saved)) return false
+            sp.edit { remove(Voice.SERVER_URL) }
+            return true
+        }
+
         fun initDefault(sharedPreferences: SharedPreferences): AppPrefs {
+            migrateLegacyVoiceServerUrl(sharedPreferences)
             val instance = AppPrefs(sharedPreferences)
             defaultInstance = instance
             sharedPreferences.registerOnSharedPreferenceChangeListener(

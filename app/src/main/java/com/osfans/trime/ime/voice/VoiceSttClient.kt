@@ -142,11 +142,17 @@ class VoiceSttClient(
                 )
             }
 
-        if (!healthResponse.ok) {
+        if (!healthResponse.isHealthy) {
+            val detail =
+                healthResponse.status
+                    .trim()
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { "Server reported status=$it" }
+                    ?: "Server reported unhealthy"
             return@withContext ConnectionTestResult(
                 healthOk = false,
                 codecs = healthResponse.codecs,
-                healthError = "Server reported ok=false",
+                healthError = detail,
             )
         }
 

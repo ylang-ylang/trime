@@ -25,7 +25,7 @@ import java.security.MessageDigest
  * by fast JVM unit tests.
  */
 object VoiceProtocol {
-    const val DEFAULT_SERVER_URL = "https://stt.cn.csylang.cn"
+    const val DEFAULT_SERVER_URL = "https://magi.cn.csylang.cn"
     const val SAMPLE_RATE_HZ = 16_000
     const val BYTES_PER_SAMPLE = 2
     const val CHUNK_DURATION_MS = 100
@@ -42,6 +42,12 @@ object VoiceProtocol {
     const val ERROR_CODE_INVALID_PERMIT = "invalid_permit"
 
     private val HOTWORD_SEPARATORS = Regex("[,，、;；\\r\\n]+")
+    private val LEGACY_SERVER_URLS =
+        setOf(
+            "https://stt.cn.csylang.cn",
+            "http://stt.cn.csylang.cn",
+            "stt.cn.csylang.cn",
+        )
 
     @OptIn(ExperimentalSerializationApi::class)
     val json: Json =
@@ -54,8 +60,12 @@ object VoiceProtocol {
     @Serializable
     data class HealthResponse(
         val ok: Boolean = false,
+        val status: String = "",
         val codecs: List<String> = emptyList(),
-    )
+    ) {
+        val isHealthy: Boolean
+            get() = ok || status.equals("ok", ignoreCase = true)
+    }
 
     @Serializable
     data class PermitRequest(
@@ -139,6 +149,11 @@ object VoiceProtocol {
     fun normalizeMode(rawMode: String): String = when (rawMode.trim().lowercase()) {
         "hold" -> "hold"
         else -> "tap"
+    }
+
+    fun isLegacyServerUrl(rawUrl: String?): Boolean {
+        val normalized = rawUrl?.trim()?.trimEnd('/')?.lowercase() ?: return false
+        return normalized in LEGACY_SERVER_URLS
     }
 
     fun normalizeBaseUrl(rawUrl: String): String {

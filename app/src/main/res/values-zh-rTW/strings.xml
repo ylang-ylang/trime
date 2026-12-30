@@ -298,7 +298,7 @@
     <string name="app_update_install_launch_failed">無法開啟系統安裝程式</string>
     <string name="voice_input">語音輸入</string>
     <string name="voice_server_url">語音服務位址</string>
-    <string name="voice_server_url_hint">填寫 raft-stt-sidecar 服務基底位址（例如 https://stt.cn.csylang.cn）</string>
+    <string name="voice_server_url_hint">填寫 Magi 語音服務基底位址（例如 https://magi.cn.csylang.cn）</string>
     <string name="voice_api_token">API Token</string>
     <string name="voice_api_token_hint">用於簽發語音辨識憑證的 Bearer Token，不會以明文顯示或記錄至日誌。</string>
     <string name="voice_token_not_configured">未設定</string>
@@ -322,7 +322,8 @@
     <string name="voice_test_connection">測試連線</string>
     <string name="voice_test_connection_summary">檢查服務健康狀態並驗證 API Token</string>
     <string name="voice_test_connection_testing">正在測試連線…</string>
-    <string name="voice_test_health_ok">服務健康檢查：正常（編碼：%1$s）</string>
+    <string name="voice_test_health_ok">服務健康檢查：正常</string>
+    <string name="voice_test_health_ok_codecs">服務健康檢查：正常（編碼：%1$s）</string>
     <string name="voice_test_health_failed">服務健康檢查失敗：%1$s</string>
     <string name="voice_test_auth_skipped">驗證檢查：未設定 API Token（僅完成健康檢查）</string>
     <string name="voice_test_auth_ok">驗證檢查：通過（已簽發可重複使用憑證）</string>
