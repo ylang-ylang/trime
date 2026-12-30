@@ -278,6 +278,7 @@
     <string name="app_update_available_summary">发现新版本 %1$s（%2$s MB）· 点击立即更新</string>
     <string name="app_update_available_dialog_title">发现新版本</string>
     <string name="app_update_available_dialog_message">当前版本：%1$s\n最新版本：%2$s（%3$s MB）\n\n更新内容：\n%4$s</string>
+    <string name="app_update_source_line">来源：%1$s</string>
     <string name="app_update_no_notes">暂无更新说明。</string>
     <string name="app_update_now_action">立即更新</string>
     <string name="app_update_downloading_summary">正在下载 %1$s… %2$d%%（%3$s / %4$s MB）</string>

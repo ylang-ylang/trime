@@ -16,6 +16,7 @@ import androidx.preference.Preference
 import com.osfans.trime.BuildConfig
 import com.osfans.trime.R
 import com.osfans.trime.core.data.AppUpdateManager
+import com.osfans.trime.core.data.AppUpdateProtocol
 import com.osfans.trime.core.data.UpdateManifest
 import com.osfans.trime.util.toast
 import kotlinx.coroutines.launch
@@ -73,12 +74,22 @@ object AppUpdateUiHelper {
                 if (state.apkFile.isFile) {
                     promptOrLaunchInstall(activity, state.apkFile)
                 } else {
-                    showUpdateAvailableDialog(activity, state.manifest)
+                    showUpdateAvailableDialog(
+                        activity = activity,
+                        manifest = state.manifest,
+                        sourceLabel = state.sourceLabel,
+                        downloadUrls = state.downloadUrls,
+                    )
                 }
             }
 
             is AppUpdateManager.State.Available -> {
-                showUpdateAvailableDialog(activity, state.manifest)
+                showUpdateAvailableDialog(
+                    activity = activity,
+                    manifest = state.manifest,
+                    sourceLabel = state.sourceLabel,
+                    downloadUrls = state.downloadUrls,
+                )
             }
 
             is AppUpdateManager.State.Idle,
@@ -91,7 +102,12 @@ object AppUpdateUiHelper {
                     if (!activity.isDialogHostAlive()) return@launch
                     when (result) {
                         is AppUpdateManager.State.Available -> {
-                            showUpdateAvailableDialog(activity, result.manifest)
+                            showUpdateAvailableDialog(
+                                activity = activity,
+                                manifest = result.manifest,
+                                sourceLabel = result.sourceLabel,
+                                downloadUrls = result.downloadUrls,
+                            )
                         }
 
                         is AppUpdateManager.State.UpToDate -> {
@@ -172,10 +188,12 @@ object AppUpdateUiHelper {
     private fun showUpdateAvailableDialog(
         activity: AppCompatActivity,
         manifest: UpdateManifest,
+        sourceLabel: String = "",
+        downloadUrls: List<String> = AppUpdateProtocol.buildDownloadCandidates(manifest),
     ) {
         if (!activity.isDialogHostAlive()) return
         val notes = manifest.notes.ifBlank { activity.getString(R.string.app_update_no_notes) }
-        val message =
+        val baseMessage =
             activity.getString(
                 R.string.app_update_available_dialog_message,
                 BuildConfig.VERSION_NAME,
@@ -183,12 +201,22 @@ object AppUpdateUiHelper {
                 AppUpdateManager.formatMiB(manifest.size),
                 notes,
             )
+        val message =
+            if (sourceLabel.isNotBlank()) {
+                "$baseMessage\n\n${activity.getString(R.string.app_update_source_line, sourceLabel)}"
+            } else {
+                baseMessage
+            }
         AlertDialog
             .Builder(activity)
             .setTitle(R.string.app_update_available_dialog_title)
             .setMessage(message)
             .setPositiveButton(R.string.app_update_now_action) { _, _ ->
-                AppUpdateManager.startDownload(manifest) { downloadedApk ->
+                AppUpdateManager.startDownload(
+                    manifest = manifest,
+                    downloadUrls = downloadUrls,
+                    sourceLabel = sourceLabel,
+                ) { downloadedApk ->
                     if (activity.isDialogHostAlive()) {
                         promptOrLaunchInstall(activity, downloadedApk)
                     }

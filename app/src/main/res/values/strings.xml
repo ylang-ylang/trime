@@ -279,6 +279,7 @@
     <string name="app_update_available_summary">New version %1$s (%2$s MB) available · Tap to update</string>
     <string name="app_update_available_dialog_title">New Version Available</string>
     <string name="app_update_available_dialog_message">Current: %1$s\nLatest: %2$s (%3$s MB)\n\nRelease notes:\n%4$s</string>
+    <string name="app_update_source_line">Source: %1$s</string>
     <string name="app_update_no_notes">No release notes provided.</string>
     <string name="app_update_now_action">Update Now</string>
     <string name="app_update_downloading_summary">Downloading %1$s… %2$d%% (%3$s / %4$s MB)</string>

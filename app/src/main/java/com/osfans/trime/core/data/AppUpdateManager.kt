@@ -20,35 +20,46 @@ import com.osfans.trime.TrimeApplication
 import com.osfans.trime.util.appContext
 import com.osfans.trime.util.createNotificationChannel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import splitties.systemservices.notificationManager
 import timber.log.Timber
 import java.io.File
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
 object AppUpdateManager {
     private const val UPDATES_DIR_NAME = "updates"
-    private const val APK_FILE_NAME = "trime-update.apk"
-    private const val TEMP_FILE_NAME = "$APK_FILE_NAME.tmp"
 
     private const val CHANNEL_ID = "app-update"
     private const val NOTIFY_ID = 2342
-    private const val CONNECT_TIMEOUT_MS = 15_000
-    private const val READ_TIMEOUT_MS = 30_000
-    private const val DOWNLOAD_READ_TIMEOUT_MS = 60_000
-    private const val MAX_REDIRECTS = 5
+
+    const val MANIFEST_CONNECT_TIMEOUT_MS = 8_000L
+    const val MANIFEST_READ_TIMEOUT_MS = 8_000L
+    const val MANIFEST_CALL_TIMEOUT_MS = 10_000L
+    const val COMPARISON_GRACE_WINDOW_MS = 2_500L
+    const val DOWNLOAD_CONNECT_TIMEOUT_MS = 10_000L
+    const val DOWNLOAD_READ_TIMEOUT_MS = 60_000L
+
     private const val BUFFER_SIZE = 64 * 1024
     private const val PROGRESS_INTERVAL_MS = 400L
 
@@ -64,12 +75,16 @@ object AppUpdateManager {
 
         data class Available(
             val manifest: UpdateManifest,
+            val sourceLabel: String = "",
+            val downloadUrls: List<String> = AppUpdateProtocol.buildDownloadCandidates(manifest),
         ) : State
 
         data class Downloading(
             val manifest: UpdateManifest,
             val downloadedBytes: Long,
             val totalBytes: Long,
+            val sourceLabel: String = "",
+            val downloadUrls: List<String> = AppUpdateProtocol.buildDownloadCandidates(manifest),
         ) : State {
             val progressPercent: Int
                 get() =
@@ -83,6 +98,8 @@ object AppUpdateManager {
         data class ReadyToInstall(
             val manifest: UpdateManifest,
             val apkFile: File,
+            val sourceLabel: String = "",
+            val downloadUrls: List<String> = AppUpdateProtocol.buildDownloadCandidates(manifest),
         ) : State
 
         data class Failed(
@@ -90,14 +107,16 @@ object AppUpdateManager {
         ) : State
     }
 
+    private val baseHttpClient: OkHttpClient by lazy {
+        OkHttpClient
+            .Builder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
     private val updatesDir: File
         get() = File(appContext.cacheDir, UPDATES_DIR_NAME)
-
-    private val apkFile: File
-        get() = File(updatesDir, APK_FILE_NAME)
-
-    private val tempFile: File
-        get() = File(updatesDir, TEMP_FILE_NAME)
 
     private val _state = MutableStateFlow<State>(State.Idle)
     val state: StateFlow<State> = _state.asStateFlow()
@@ -105,9 +124,267 @@ object AppUpdateManager {
     @Volatile
     private var downloadJob: Job? = null
 
+    private val activeDownloadCall = AtomicReference<Call?>(null)
+
+    private fun defaultUserAgent(): String = "Trime-Wanxiang/${BuildConfig.VERSION_NAME}"
+
+    internal fun buildCheckClient(
+        client: OkHttpClient = baseHttpClient,
+        connectTimeoutMs: Long = MANIFEST_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Long = MANIFEST_READ_TIMEOUT_MS,
+        callTimeoutMs: Long = MANIFEST_CALL_TIMEOUT_MS,
+    ): OkHttpClient = client
+        .newBuilder()
+        .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+        .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+        .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    internal fun buildDownloadClient(
+        client: OkHttpClient = baseHttpClient,
+        connectTimeoutMs: Long = DOWNLOAD_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Long = DOWNLOAD_READ_TIMEOUT_MS,
+    ): OkHttpClient = client
+        .newBuilder()
+        .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+        .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+        .callTimeout(0L, TimeUnit.MILLISECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
     fun cleanupStaleApks() {
-        tempFile.delete()
-        apkFile.delete()
+        cleanupDirectory(updatesDir)
+    }
+
+    private fun cleanupDirectory(dir: File) {
+        dir.listFiles()?.forEach { existing ->
+            if (existing.isFile) {
+                runCatching { existing.delete() }
+            }
+        }
+    }
+
+    private fun cleanupPartFiles(dir: File) {
+        dir.listFiles()?.forEach { existing ->
+            if (existing.isFile && existing.name.endsWith(".part")) {
+                runCatching { existing.delete() }
+            }
+        }
+    }
+
+    /**
+     * Concurrently fetches all configured [releaseSources] and cancels remaining slow requests
+     * once [graceWindowMs] elapses after the first valid manifest arrives.
+     */
+    internal suspend fun fetchReleaseSources(
+        releaseSources: List<ReleaseSource> = AppUpdateProtocol.DEFAULT_RELEASE_SOURCES,
+        client: OkHttpClient = baseHttpClient,
+        graceWindowMs: Long = COMPARISON_GRACE_WINDOW_MS,
+        allowLoopbackHttp: Boolean = false,
+    ): List<SourceFetchResult> = withContext(Dispatchers.IO) {
+        if (releaseSources.isEmpty()) return@withContext emptyList()
+
+        val checkClient = buildCheckClient(client)
+        val fetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val channel = Channel<Pair<Int, SourceFetchResult>>(releaseSources.size)
+        val activeCalls = CopyOnWriteArrayList<Call>()
+        val startAllNs = System.nanoTime()
+        val userAgent = defaultUserAgent()
+
+        val jobs =
+            releaseSources.mapIndexed { index, source ->
+                fetchScope.launch {
+                    val startNs = System.nanoTime()
+                    val outcome =
+                        try {
+                            val request =
+                                Request
+                                    .Builder()
+                                    .url(source.manifestUrl)
+                                    .header("User-Agent", userAgent)
+                                    .header("Accept", "application/json")
+                                    .get()
+                                    .build()
+                            val call = checkClient.newCall(request)
+                            activeCalls.add(call)
+                            try {
+                                call.execute().use { response ->
+                                    val latencyMs =
+                                        TimeUnit.NANOSECONDS
+                                            .toMillis(System.nanoTime() - startNs)
+                                            .coerceAtLeast(0L)
+                                    if (!response.isSuccessful) {
+                                        SourceFetchResult(
+                                            source = source,
+                                            latencyMs = latencyMs,
+                                            error = "HTTP ${response.code}",
+                                        )
+                                    } else {
+                                        val body = response.body?.string().orEmpty()
+                                        val manifest = AppUpdateProtocol.parseManifest(body)
+                                        if (!AppUpdateProtocol.isManifestValid(manifest, allowLoopbackHttp)) {
+                                            SourceFetchResult(
+                                                source = source,
+                                                latencyMs = latencyMs,
+                                                error = "Invalid manifest",
+                                            )
+                                        } else {
+                                            SourceFetchResult(
+                                                source = source,
+                                                manifest = manifest,
+                                                latencyMs = latencyMs,
+                                            )
+                                        }
+                                    }
+                                }
+                            } finally {
+                                activeCalls.remove(call)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            val latencyMs =
+                                TimeUnit.NANOSECONDS
+                                    .toMillis(System.nanoTime() - startNs)
+                                    .coerceAtLeast(0L)
+                            val msg = e.message?.ifBlank { null } ?: e.javaClass.simpleName
+                            SourceFetchResult(
+                                source = source,
+                                latencyMs = latencyMs,
+                                error = msg,
+                            )
+                        }
+                    channel.trySend(index to outcome)
+                }
+            }
+
+        val settled = HashMap<Int, SourceFetchResult>(releaseSources.size)
+        var firstValidAtNs: Long? = null
+        try {
+            while (settled.size < releaseSources.size) {
+                val received =
+                    if (firstValidAtNs == null) {
+                        channel.receive()
+                    } else {
+                        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstValidAtNs)
+                        val remainingMs = graceWindowMs - elapsedMs
+                        if (remainingMs <= 0L) {
+                            null
+                        } else {
+                            withTimeoutOrNull(remainingMs) { channel.receive() }
+                        }
+                    } ?: break
+
+                settled[received.first] = received.second
+                if (firstValidAtNs == null &&
+                    received.second.error == null &&
+                    received.second.manifest != null
+                ) {
+                    firstValidAtNs = System.nanoTime()
+                }
+            }
+        } finally {
+            for (call in activeCalls) {
+                runCatching { call.cancel() }
+            }
+            for (job in jobs) {
+                job.cancel()
+            }
+            fetchScope.cancel()
+            channel.close()
+        }
+
+        val totalElapsedMs =
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startAllNs).coerceAtLeast(0L)
+        releaseSources.mapIndexed { index, source ->
+            settled[index]
+                ?: SourceFetchResult(
+                    source = source,
+                    latencyMs = totalElapsedMs,
+                    error = "timeout",
+                )
+        }
+    }
+
+    /**
+     * Resolves the best available update by racing [releaseSources] concurrently, falling back
+     * to a single short-timeout GitHub Releases API request only when every direct source fails.
+     */
+    internal suspend fun resolveLatestUpdate(
+        releaseSources: List<ReleaseSource> = AppUpdateProtocol.DEFAULT_RELEASE_SOURCES,
+        apiFallbackUrl: String? = AppUpdateProtocol.LATEST_RELEASE_API_URL,
+        client: OkHttpClient = baseHttpClient,
+        graceWindowMs: Long = COMPARISON_GRACE_WINDOW_MS,
+        allowLoopbackHttp: Boolean = false,
+        noApkAssetMessage: String = "No installable APK found in latest release",
+    ): SelectedUpdate = withContext(Dispatchers.IO) {
+        val outcomes =
+            fetchReleaseSources(
+                releaseSources = releaseSources,
+                client = client,
+                graceWindowMs = graceWindowMs,
+                allowLoopbackHttp = allowLoopbackHttp,
+            )
+        val selected = AppUpdateProtocol.selectBestUpdate(outcomes, allowLoopbackHttp = allowLoopbackHttp)
+        if (selected != null) {
+            Timber.i(
+                "Update check raced %d sources -> picked %s (%dms, v%s, %d download URLs)",
+                outcomes.size,
+                selected.source.label,
+                selected.latencyMs,
+                selected.manifest.versionName,
+                selected.downloadUrls.size,
+            )
+            return@withContext selected
+        }
+
+        val directErrors =
+            outcomes
+                .mapNotNull { outcome ->
+                    outcome.error?.ifBlank { null }?.let { "${outcome.source.label}: $it" }
+                }.joinToString("; ")
+        Timber.w(
+            "All direct update manifest sources failed (%s), falling back to GitHub Releases API",
+            directErrors,
+        )
+
+        val fallbackUrl =
+            apiFallbackUrl?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw IOException(directErrors.ifBlank { "Update check failed" })
+
+        val checkClient = buildCheckClient(client)
+        val startNs = System.nanoTime()
+        val releaseJson =
+            executeGetText(
+                client = checkClient,
+                url = fallbackUrl,
+                accept = "application/vnd.github+json",
+            )
+        val release = AppUpdateProtocol.parseRelease(releaseJson)
+        val manifest =
+            AppUpdateProtocol.findManifestAsset(release)?.let { asset ->
+                val manifestJson = executeGetText(client = checkClient, url = asset.browserDownloadUrl)
+                AppUpdateProtocol.parseManifest(manifestJson)
+            }
+                ?: AppUpdateProtocol.fallbackManifestFromRelease(release)
+                ?: throw IOException(noApkAssetMessage)
+
+        val downloadUrls =
+            AppUpdateProtocol.buildDownloadCandidates(manifest, allowLoopbackHttp = allowLoopbackHttp)
+        if (downloadUrls.isEmpty()) {
+            throw IOException(noApkAssetMessage)
+        }
+        val latencyMs =
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs).coerceAtLeast(0L)
+        SelectedUpdate(
+            source = ReleaseSource(id = "github-api", label = "GitHub", manifestUrl = fallbackUrl),
+            manifest = manifest,
+            latencyMs = latencyMs,
+            downloadUrls = downloadUrls,
+        )
     }
 
     suspend fun checkForUpdate(): State = withContext(Dispatchers.IO) {
@@ -117,31 +394,27 @@ object AppUpdateManager {
         _state.value = State.Checking
         val result =
             runCatching {
-                val manifest =
-                    AppUpdateProtocol.resolveLatestManifest(
-                        fetchText = { url, accept -> fetchText(url, accept) },
+                val selected =
+                    resolveLatestUpdate(
                         noApkAssetMessage = appContext.getString(R.string.app_update_no_apk_asset),
-                        onDirectFailure = { e ->
-                            Timber.w(
-                                e,
-                                "Direct update manifest fetch failed, falling back to GitHub Releases API",
-                            )
-                        },
                     )
-
                 val isNewer =
                     AppUpdateProtocol.isNewerVersion(
-                        remote = manifest,
+                        remote = selected.manifest,
                         localVersionCode = BuildConfig.VERSION_CODE,
                         localVersionName = BuildConfig.VERSION_NAME,
                     )
                 if (isNewer) {
-                    State.Available(manifest)
+                    State.Available(
+                        manifest = selected.manifest,
+                        sourceLabel = selected.source.label,
+                        downloadUrls = selected.downloadUrls,
+                    )
                 } else {
                     cleanupStaleApks()
                     State.UpToDate(
                         currentVersionName = BuildConfig.VERSION_NAME,
-                        latestVersionName = manifest.versionName,
+                        latestVersionName = selected.manifest.versionName,
                     )
                 }
             }.getOrElse { e ->
@@ -154,24 +427,31 @@ object AppUpdateManager {
 
     fun startDownload(
         manifest: UpdateManifest,
+        downloadUrls: List<String> = AppUpdateProtocol.buildDownloadCandidates(manifest),
+        sourceLabel: String = "",
         onReadyToInstall: ((File) -> Unit)? = null,
     ) {
         if (downloadJob?.isActive == true) return
         downloadJob =
             TrimeApplication.getInstance().coroutineScope.launch(Dispatchers.IO) {
-                runDownload(manifest, onReadyToInstall)
+                runDownload(manifest, downloadUrls, sourceLabel, onReadyToInstall)
             }
     }
 
     fun cancelDownload() {
+        activeDownloadCall.getAndSet(null)?.cancel()
         downloadJob?.cancel()
         downloadJob = null
-        tempFile.delete()
+        cleanupPartFiles(updatesDir)
         notificationManager.cancel(NOTIFY_ID)
         val current = _state.value
         _state.value =
             if (current is State.Downloading) {
-                State.Available(current.manifest)
+                State.Available(
+                    manifest = current.manifest,
+                    sourceLabel = current.sourceLabel,
+                    downloadUrls = current.downloadUrls,
+                )
             } else {
                 State.Idle
             }
@@ -213,13 +493,188 @@ object AppUpdateManager {
         }
     }
 
+    /**
+     * Downloads and SHA-256 verifies the update APK into [updatesDir]:
+     * - Sanitizes target filename from `manifest.apkName` (fallback `trime-update.apk`) to prevent
+     *   path traversal.
+     * - Reuses existing cached file immediately if SHA-256 already matches.
+     * - Cleans stale cache files, then tries [downloadUrls] sequentially, writing to
+     *   `${target.name}.part` with streaming SHA-256 and atomic promotion via `renameTo`
+     *   (fallback `copyTo`).
+     * - Any single-source failure deletes `.part` immediately and falls back to the next URL.
+     */
+    internal suspend fun downloadApkToDir(
+        updatesDir: File,
+        manifest: UpdateManifest,
+        downloadUrls: List<String> = AppUpdateProtocol.buildDownloadCandidates(manifest),
+        client: OkHttpClient = baseHttpClient,
+        allowLoopbackHttp: Boolean = false,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null,
+    ): File = withContext(Dispatchers.IO) {
+        updatesDir.mkdirs()
+        val safeFileName =
+            AppUpdateProtocol.sanitizeApkFileName(
+                manifest.apkName.ifBlank { AppUpdateProtocol.DEFAULT_APK_FILE_NAME },
+            )
+        val targetFile = File(updatesDir, safeFileName)
+
+        if (manifest.sha256.isNotBlank() &&
+            AppUpdateProtocol.isFileChecksumValid(targetFile, manifest.sha256)
+        ) {
+            Timber.i("Reusing verified cached update APK: %s", targetFile.name)
+            return@withContext targetFile
+        }
+
+        val candidates =
+            downloadUrls
+                .map { it.trim() }
+                .filter { AppUpdateProtocol.isValidApkUrl(it, allowLoopbackHttp) }
+                .distinct()
+        if (candidates.isEmpty()) {
+            throw IOException("No installable APK found in latest release")
+        }
+
+        cleanupDirectory(updatesDir)
+
+        val downloadClient = buildDownloadClient(client)
+        val partFile = File(updatesDir, "${targetFile.name}.part")
+        var lastError: Exception? = null
+
+        for ((index, url) in candidates.withIndex()) {
+            coroutineContext.ensureActive()
+            partFile.delete()
+            Timber.i(
+                "Downloading app update %s (%d/%d) from %s",
+                manifest.versionName,
+                index + 1,
+                candidates.size,
+                url,
+            )
+            try {
+                downloadSingleCandidate(
+                    client = downloadClient,
+                    url = url,
+                    partFile = partFile,
+                    manifest = manifest,
+                    onProgress = onProgress,
+                )
+
+                if (targetFile.exists() && !targetFile.delete()) {
+                    Timber.w("Failed to delete previous cached update APK before rename")
+                }
+                if (!partFile.renameTo(targetFile)) {
+                    partFile.copyTo(targetFile, overwrite = true)
+                    partFile.delete()
+                }
+                return@withContext targetFile
+            } catch (e: CancellationException) {
+                partFile.delete()
+                throw e
+            } catch (e: Exception) {
+                partFile.delete()
+                lastError = e
+                Timber.w(e, "App update download failed from %s", url)
+                if (index + 1 < candidates.size) {
+                    onProgress?.invoke(0L, manifest.size)
+                }
+            }
+        }
+
+        throw lastError ?: IOException("Update download failed")
+    }
+
+    private suspend fun downloadSingleCandidate(
+        client: OkHttpClient,
+        url: String,
+        partFile: File,
+        manifest: UpdateManifest,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)?,
+    ) {
+        val request =
+            Request
+                .Builder()
+                .url(url)
+                .header("User-Agent", defaultUserAgent())
+                .get()
+                .build()
+        val call = client.newCall(request)
+        activeDownloadCall.set(call)
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("HTTP ${response.code}")
+                }
+                val body = response.body ?: throw IOException("Empty download response")
+                val contentLength =
+                    body.contentLength().takeIf { it > 0L } ?: manifest.size
+                val digest = MessageDigest.getInstance("SHA-256")
+                var downloaded = 0L
+                var lastNotifyTime = 0L
+                var lastPercent = -1
+
+                onProgress?.invoke(0L, contentLength)
+
+                body.byteStream().use { input ->
+                    partFile.outputStream().buffered(BUFFER_SIZE).use { output ->
+                        val buffer = ByteArray(BUFFER_SIZE)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            output.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                            downloaded += read
+
+                            val now = System.currentTimeMillis()
+                            val percent =
+                                if (contentLength > 0L) {
+                                    ((downloaded * 100L) / contentLength).toInt().coerceIn(0, 100)
+                                } else {
+                                    0
+                                }
+                            if (percent != lastPercent &&
+                                (now - lastNotifyTime >= PROGRESS_INTERVAL_MS || percent == 100)
+                            ) {
+                                lastNotifyTime = now
+                                lastPercent = percent
+                                onProgress?.invoke(downloaded, contentLength)
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+
+                if (downloaded <= 0L || partFile.length() <= 0L) {
+                    throw IOException("Downloaded APK is empty")
+                }
+
+                if (manifest.sha256.isNotBlank()) {
+                    val actualSha256 =
+                        digest.digest().joinToString("") { String.format(Locale.US, "%02x", it) }
+                    if (!AppUpdateProtocol.isChecksumMatch(actualSha256, manifest.sha256)) {
+                        throw IOException("SHA-256 mismatch: $actualSha256")
+                    }
+                }
+            }
+        } finally {
+            activeDownloadCall.compareAndSet(call, null)
+        }
+    }
+
     private suspend fun runDownload(
         manifest: UpdateManifest,
+        downloadUrls: List<String>,
+        sourceLabel: String,
         onReadyToInstall: ((File) -> Unit)?,
     ) {
         ensureChannel()
-        val candidates = AppUpdateProtocol.buildDownloadCandidates(manifest)
-        if (candidates.isEmpty()) {
+        val effectiveCandidates =
+            downloadUrls
+                .map { it.trim() }
+                .filter { AppUpdateProtocol.isValidApkUrl(it) }
+                .distinct()
+        if (effectiveCandidates.isEmpty()) {
             val msg = appContext.getString(R.string.app_update_no_apk_asset)
             _state.value = State.Failed(msg)
             showFailureNotification(msg)
@@ -227,35 +682,43 @@ object AppUpdateManager {
             return
         }
 
-        var lastError = ""
         try {
-            var downloaded = false
-            for (url in candidates) {
-                coroutineContext.ensureActive()
-                Timber.i("Downloading app update %s from %s", manifest.versionName, url)
-                try {
-                    downloadAndVerify(manifest, url)
-                    downloaded = true
-                    break
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Timber.w(e, "App update download failed from %s", url)
-                    tempFile.delete()
-                    lastError = e.message ?: e.javaClass.simpleName
-                }
-            }
+            val readyFile =
+                downloadApkToDir(
+                    updatesDir = updatesDir,
+                    manifest = manifest,
+                    downloadUrls = effectiveCandidates,
+                    onProgress = { downloadedBytes, totalBytes ->
+                        val percent =
+                            if (totalBytes > 0L) {
+                                ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                            } else {
+                                0
+                            }
+                        _state.value =
+                            State.Downloading(
+                                manifest = manifest,
+                                downloadedBytes = downloadedBytes,
+                                totalBytes = totalBytes,
+                                sourceLabel = sourceLabel,
+                                downloadUrls = effectiveCandidates,
+                            )
+                        showProgressNotification(
+                            versionName = manifest.versionName,
+                            percent = percent,
+                            downloadedBytes = downloadedBytes,
+                            totalBytes = totalBytes,
+                        )
+                    },
+                )
 
-            if (!downloaded) {
-                val msg = lastError.ifBlank { appContext.getString(R.string.app_update_failed_generic) }
-                _state.value = State.Failed(msg)
-                showFailureNotification(msg)
-                return
-            }
-
-            promoteTempFile()
-            val readyFile = apkFile
-            _state.value = State.ReadyToInstall(manifest, readyFile)
+            _state.value =
+                State.ReadyToInstall(
+                    manifest = manifest,
+                    apkFile = readyFile,
+                    sourceLabel = sourceLabel,
+                    downloadUrls = effectiveCandidates,
+                )
             showReadyNotification(manifest.versionName)
             if (onReadyToInstall != null) {
                 withContext(Dispatchers.Main) {
@@ -263,14 +726,21 @@ object AppUpdateManager {
                 }
             }
         } catch (e: CancellationException) {
-            tempFile.delete()
+            cleanupPartFiles(updatesDir)
             notificationManager.cancel(NOTIFY_ID)
-            _state.value = State.Available(manifest)
+            _state.value =
+                State.Available(
+                    manifest = manifest,
+                    sourceLabel = sourceLabel,
+                    downloadUrls = effectiveCandidates,
+                )
             throw e
         } catch (e: Exception) {
             Timber.e(e, "App update failed")
-            tempFile.delete()
-            val msg = e.message ?: e.javaClass.simpleName
+            cleanupPartFiles(updatesDir)
+            val msg =
+                e.message?.ifBlank { null }
+                    ?: appContext.getString(R.string.app_update_failed_generic)
             _state.value = State.Failed(msg)
             showFailureNotification(msg)
         } finally {
@@ -278,131 +748,26 @@ object AppUpdateManager {
         }
     }
 
-    private suspend fun downloadAndVerify(
-        manifest: UpdateManifest,
-        url: String,
-    ) {
-        updatesDir.mkdirs()
-        cleanupStaleApks()
-        val tmp = tempFile
-
-        val connection = openWithRedirects(url, readTimeoutMs = DOWNLOAD_READ_TIMEOUT_MS)
-        try {
-            val contentLength =
-                connection
-                    .getHeaderField("Content-Length")
-                    ?.toLongOrNull()
-                    ?.takeIf { it > 0L }
-                    ?: manifest.size
-            val digest = MessageDigest.getInstance("SHA-256")
-            var downloaded = 0L
-            var lastNotifyTime = 0L
-            var lastPercent = -1
-
-            _state.value = State.Downloading(manifest, 0L, contentLength)
-            showProgressNotification(manifest.versionName, 0, 0L, contentLength)
-
-            connection.inputStream.use { input ->
-                tmp.outputStream().buffered(BUFFER_SIZE).use { output ->
-                    val buffer = ByteArray(BUFFER_SIZE)
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        digest.update(buffer, 0, read)
-                        downloaded += read
-
-                        val now = System.currentTimeMillis()
-                        val percent =
-                            if (contentLength > 0L) {
-                                ((downloaded * 100L) / contentLength).toInt().coerceIn(0, 100)
-                            } else {
-                                0
-                            }
-                        if (percent != lastPercent &&
-                            (now - lastNotifyTime >= PROGRESS_INTERVAL_MS || percent == 100)
-                        ) {
-                            lastNotifyTime = now
-                            lastPercent = percent
-                            _state.value = State.Downloading(manifest, downloaded, contentLength)
-                            showProgressNotification(manifest.versionName, percent, downloaded, contentLength)
-                        }
-                    }
-                    output.flush()
-                }
-            }
-
-            if (manifest.sha256.isNotBlank()) {
-                val actualSha256 =
-                    digest.digest().joinToString("") { String.format(Locale.US, "%02x", it) }
-                if (!AppUpdateProtocol.isChecksumMatch(actualSha256, manifest.sha256)) {
-                    throw IOException("SHA-256 mismatch: $actualSha256")
-                }
-            }
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-    private fun promoteTempFile() {
-        val target = apkFile
-        val tmp = tempFile
-        if (target.exists() && !target.delete()) {
-            Timber.w("Failed to delete previous cached update APK before rename")
-        }
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
-        }
-    }
-
-    private fun fetchText(
+    private fun executeGetText(
+        client: OkHttpClient,
         url: String,
         accept: String? = null,
     ): String {
-        val connection = openWithRedirects(url, accept = accept, readTimeoutMs = READ_TIMEOUT_MS)
-        return try {
-            connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        } finally {
-            connection.disconnect()
+        val builder =
+            Request
+                .Builder()
+                .url(url)
+                .header("User-Agent", defaultUserAgent())
+                .get()
+        if (!accept.isNullOrBlank()) {
+            builder.header("Accept", accept)
         }
-    }
-
-    private fun openWithRedirects(
-        initialUrl: String,
-        accept: String? = null,
-        readTimeoutMs: Int = READ_TIMEOUT_MS,
-    ): HttpURLConnection {
-        var currentUrl = initialUrl
-        repeat(MAX_REDIRECTS + 1) {
-            val connection =
-                (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = false
-                    connectTimeout = CONNECT_TIMEOUT_MS
-                    readTimeout = readTimeoutMs
-                    requestMethod = "GET"
-                    setRequestProperty("User-Agent", "Trime-Wanxiang/${BuildConfig.VERSION_NAME}")
-                    if (!accept.isNullOrBlank()) {
-                        setRequestProperty("Accept", accept)
-                    }
-                }
-            val code = connection.responseCode
-            if (code in 300..399) {
-                val location = connection.getHeaderField("Location")
-                connection.disconnect()
-                if (location.isNullOrBlank()) {
-                    throw IOException("HTTP $code without Location header")
-                }
-                currentUrl = URL(URL(currentUrl), location).toString()
-            } else if (code in 200..299) {
-                return connection
-            } else {
-                connection.disconnect()
-                throw IOException("HTTP $code")
+        client.newCall(builder.build()).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("HTTP ${response.code}")
             }
+            return response.body?.string() ?: throw IOException("Empty response")
         }
-        throw IOException("Too many redirects")
     }
 
     private fun ensureChannel() {
