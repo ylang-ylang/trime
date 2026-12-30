@@ -52,8 +52,14 @@ class KeyView(
         textAlign = Paint.Align.CENTER
     }
 
-    private var cachedIcon: IconicsDrawable? = null
-    private var cachedIconName: String? = null
+    private class IconCacheEntry(
+        val name: String,
+        val size: Int,
+        val drawable: IconicsDrawable,
+    )
+
+    private val cachedIcons = ArrayList<IconCacheEntry>(2)
+    private val labelBounds = Rect()
 
     private val cachedLocation = intArrayOf(0, 0)
     private val cachedBounds = Rect()
@@ -325,9 +331,32 @@ class KeyView(
             val centerY = (height - paddingTop - paddingBottom) / 2f + paddingTop
             val fontMetrics = textPaint.fontMetrics
             val adjustmentY = -(fontMetrics.ascent + fontMetrics.descent) / 2f
+            val visualOffsetX = if (needsVisualHorizontalCentering(label)) {
+                textPaint.getTextBounds(label, 0, label.length, labelBounds)
+                visualCenterOffsetX(textPaint.measureText(label), labelBounds.left, labelBounds.right)
+            } else {
+                0f
+            }
 
-            canvas.drawText(label, centerX + sp(key.keyTextOffsetX), centerY + adjustmentY + sp(key.keyTextOffsetY), textPaint)
+            canvas.drawText(
+                label,
+                centerX + visualOffsetX + sp(key.keyTextOffsetX),
+                centerY + adjustmentY + sp(key.keyTextOffsetY),
+                textPaint,
+            )
         }
+    }
+
+    private fun getCachedIcon(cmdName: String, size: Int): IconicsDrawable {
+        for (i in cachedIcons.indices) {
+            val entry = cachedIcons[i]
+            if (entry.name == cmdName && entry.size == size) return entry.drawable
+        }
+        val drawable = IconicsDrawable(context, cmdName).apply {
+            sizeDp = size
+        }
+        cachedIcons.add(IconCacheEntry(cmdName, size, drawable))
+        return drawable
     }
 
     private fun drawIcon(
@@ -342,16 +371,7 @@ class KeyView(
         val halfSize = size / 2
 
         val cmdName = iconName.toIconName()
-        val icon = if (cachedIconName == cmdName) {
-            cachedIcon!!
-        } else {
-            IconicsDrawable(context, cmdName).apply {
-                sizeDp = size
-            }.also {
-                cachedIcon = it
-                cachedIconName = cmdName
-            }
-        }
+        val icon = getCachedIcon(cmdName, size)
 
         icon.colorFilter = PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN)
 
@@ -406,6 +426,20 @@ class KeyView(
                 val lineY = startY + lineHeight * i
                 canvas.drawText(lines[i], centerX, lineY, symbolPaint)
             }
+        }
+    }
+
+    companion object {
+        internal fun needsVisualHorizontalCentering(label: String): Boolean = label.length == 1 && (label[0] == '\uFF0C' || label[0] == '\u3002')
+
+        internal fun visualCenterOffsetX(
+            advance: Float,
+            boundsLeft: Int,
+            boundsRight: Int,
+        ): Float = if (boundsRight > boundsLeft) {
+            advance / 2f - (boundsLeft + boundsRight) / 2f
+        } else {
+            0f
         }
     }
 }

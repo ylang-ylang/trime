@@ -10,7 +10,6 @@ import com.osfans.trime.data.theme.model.TextKeyboard
 import io.kotest.core.spec.style.BehaviorSpec
 import io.kotest.matchers.maps.shouldContainKey
 import io.kotest.matchers.shouldBe
-import io.kotest.matchers.shouldNotBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import java.io.File
 
@@ -54,7 +53,7 @@ class ThemeGoldenTest :
                     val enterLabel = theme.style.enterLabels
                     enterLabel.go shouldBe "前往"
                     enterLabel.done shouldBe "完成"
-                    enterLabel.default shouldBe "Enter"
+                    enterLabel.default shouldBe "ic@keyboard_return"
                 }
 
                 Then("all 50 preset keyboards are decoded") {
@@ -69,18 +68,46 @@ class ThemeGoldenTest :
                     theme.presetKeyboards.filterValues { it.keys.isEmpty() }.keys shouldBe emptySet()
                 }
 
-                Then("the default keyboard decodes keys incl. inline flow mappings and per-key colors") {
+                Then("the default and letter keyboards decode symmetric 4-row layouts with modern bindings") {
                     val keyboard = theme.presetKeyboards.getValue("default")
+                    val letter = theme.presetKeyboards.getValue("letter")
                     keyboard.name shouldBe "26键默认布局"
                     keyboard.author shouldBe "暖暖"
                     keyboard.width shouldBe 10f
                     keyboard.asciiMode shouldBe 0
+                    keyboard.resetAsciiMode shouldBe true
+                    keyboard.lock shouldBe true
+                    keyboard.asciiKeyboard shouldBe "letter"
+                    keyboard.labelTransform shouldBe TextKeyboard.LabelTransform.UPPERCASE
                     keyboard.keys.size shouldBe 37
+
                     val firstKey = keyboard.keys.first()
                     firstKey.click shouldBe KeyActionToken.Plain("q")
                     firstKey.longClick shouldBe KeyActionToken.Plain("1")
+                    firstKey.swipeUp shouldBe KeyActionToken.Plain("1")
                     firstKey.keyBackColor shouldBe "bh1"
                     firstKey.keyTextColor shouldBe "th1"
+
+                    // Bottom row sums cleanly to 100% and matches letter keyboard symmetry
+                    val bottomRow = keyboard.keys.takeLast(7)
+                    bottomRow.map { it.width }.sum() shouldBe 100f
+                    bottomRow.map { it.click } shouldBe listOf(
+                        KeyActionToken.Plain("Keyboard_symbol_key"),
+                        KeyActionToken.Plain("Mode_switch_cn_en"),
+                        KeyActionToken.Plain(","),
+                        KeyActionToken.Plain("space"),
+                        KeyActionToken.Plain("."),
+                        KeyActionToken.Plain("Keyboard_number"),
+                        KeyActionToken.Plain("Return"),
+                    )
+                    bottomRow[1].longClick shouldBe KeyActionToken.Plain("IME_switch")
+                    bottomRow[3].longClick shouldBe KeyActionToken.Plain("voice_input")
+                    bottomRow[3].swipeUp shouldBe null
+
+                    letter.asciiMode shouldBe 1
+                    letter.resetAsciiMode shouldBe true
+                    letter.labelTransform shouldBe TextKeyboard.LabelTransform.UPPERCASE
+                    letter.keys shouldBe keyboard.keys
                 }
 
                 Then("all 46 color schemes are decoded, with the default scheme intact") {
@@ -185,29 +212,62 @@ class ThemeGoldenTest :
                     result.shouldBeInstanceOf<ThemeLoader.ThemeLoadResult.Success>()
                 }
 
-                Then("the toolbar contains the voice_input button with Voice_settings long press") {
+                Then("the toolbar is trimmed to 4 clean right-side buttons including voice_input") {
                     val theme = result.shouldBeInstanceOf<ThemeLoader.ThemeLoadResult.Success>().theme
-                    val voiceButton = theme.toolBar.buttons.firstOrNull { it.action == "voice_input" }
-                    voiceButton shouldNotBe null
-                    voiceButton!!.action shouldBe "voice_input"
+                    theme.toolBar.primaryButton?.action shouldBe "menu_keyboard"
+                    theme.toolBar.primaryButton?.foreground?.style shouldBe "ic@dots_horizontal"
+                    theme.toolBar.buttons.map { it.action } shouldBe listOf(
+                        "Hide",
+                        "voice_input",
+                        "liquid_keyboard_emoji",
+                        "clipboard_window",
+                    )
+                    val voiceButton = theme.toolBar.buttons.first { it.action == "voice_input" }
                     voiceButton.longPressAction shouldBe "Voice_settings"
                     voiceButton.foreground.style shouldBe "ic@microphone"
                     theme.presetKeys shouldContainKey "voice_input"
                     theme.presetKeys shouldContainKey "Voice_settings"
+                    theme.presetKeys shouldContainKey "Mode_switch_cn_en"
+                    theme.presetKeys.getValue("Mode_switch_cn_en").states shouldBe listOf("双/英", "英/双")
+                    theme.presetKeys shouldContainKey "Keyboard_symbol_key"
+                    theme.presetKeys.getValue("Keyboard_symbol_key").label shouldBe "符号"
                 }
 
-                Then("slash-path custom patches override style and color schemes") {
+                Then("slash-path custom patches override style and symmetric light/dark color schemes") {
                     val theme = result.shouldBeInstanceOf<ThemeLoader.ThemeLoadResult.Success>().theme
                     theme.style.keyboardHeight shouldBe 275
                     theme.style.keyboardHeightLand shouldBe 215
                     theme.style.keyHeight shouldBe 54
-                    theme.style.verticalGap shouldBe 10
+                    theme.style.horizontalGap shouldBe 5
+                    theme.style.verticalGap shouldBe 9
+                    theme.style.keyboardPadding shouldBe 4
+                    theme.style.keyboardPaddingBottom shouldBe 4
+                    theme.style.roundCorner shouldBe 7f
+                    theme.style.keyBorder shouldBe 0
                     theme.style.candidateViewHeight shouldBe 36
                     theme.style.candidateTextSize shouldBe 20f
-                    theme.style.keyTextSize shouldBe 25f
-                    theme.presetColorSchemes.getValue("default")["dark_scheme"] shouldBe "dark_modern"
+                    theme.style.keyTextSize shouldBe 22f
+                    theme.style.keyLongTextSize shouldBe 14f
+                    theme.style.symbolTextSize shouldBe 10f
+                    theme.style.keySymbolOffsetY shouldBe 2f
+
+                    val light = theme.presetColorSchemes.getValue("default")
+                    light["dark_scheme"] shouldBe "dark_modern"
+                    light["keyboard_back_color"] shouldBe "0xffeceff3"
+                    light["back_color"] shouldBe "0xfff6f7f9"
+                    light["key_back_color"] shouldBe "0xffffffff"
+                    light["bgn"] shouldBe "0xffd8dde4"
+                    light["benter"] shouldBe "0xffd8dde4"
+
                     theme.presetColorSchemes shouldContainKey "dark_modern"
-                    theme.presetColorSchemes.getValue("dark_modern")["name"] shouldBe "暗夜标准"
+                    val dark = theme.presetColorSchemes.getValue("dark_modern")
+                    dark["name"] shouldBe "暗夜标准"
+                    dark["light_scheme"] shouldBe "default"
+                    dark["keyboard_back_color"] shouldBe "0xff161618"
+                    dark["back_color"] shouldBe "0xff1c1c1e"
+                    dark["key_back_color"] shouldBe "0xff3b3c40"
+                    dark["bgn"] shouldBe "0xff27282c"
+                    dark["benter"] shouldBe "0xff27282c"
                 }
             }
         }

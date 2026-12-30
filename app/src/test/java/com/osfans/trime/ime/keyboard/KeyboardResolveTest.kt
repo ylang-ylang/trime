@@ -172,4 +172,33 @@ class KeyboardResolveTest :
                 }
             }
         }
+
+        Given("full-width CJK punctuation visual horizontal centering") {
+            When("checking which labels require visual centering") {
+                Then("only single-character full-width comma and ideographic period qualify") {
+                    KeyView.needsVisualHorizontalCentering("，") shouldBe true
+                    KeyView.needsVisualHorizontalCentering("。") shouldBe true
+                    KeyView.needsVisualHorizontalCentering(",") shouldBe false
+                    KeyView.needsVisualHorizontalCentering(".") shouldBe false
+                    KeyView.needsVisualHorizontalCentering("，。") shouldBe false
+                    KeyView.needsVisualHorizontalCentering("A") shouldBe false
+                }
+            }
+
+            When("computing horizontal offset from advance width and ink bounds") {
+                Then("a left-aligned glyph shifts right (positive) to center its ink") {
+                    // advance = 60, ink in [8..24] (center 16) -> shift right by +14
+                    KeyView.visualCenterOffsetX(60f, 8, 24) shouldBe 14f
+                }
+
+                Then("a symmetric glyph needs zero adjustment") {
+                    KeyView.visualCenterOffsetX(60f, 10, 50) shouldBe 0f
+                }
+
+                Then("empty bounds return zero safely") {
+                    KeyView.visualCenterOffsetX(60f, 0, 0) shouldBe 0f
+                    KeyView.visualCenterOffsetX(60f, 20, 10) shouldBe 0f
+                }
+            }
+        }
     })
