@@ -58,6 +58,7 @@ object InputFeedbackManager {
     @MainThread
     fun init(context: Context) {
         resetSpeechRequests()
+        cachedVibratorState = null
         applicationContext = context.applicationContext
         speech.init()
         sounds.init()
@@ -174,7 +175,32 @@ object InputFeedbackManager {
         cacheSoundId()
     }
 
-    private const val DEFAULT_CLICK_DURATION_MS = 12L
+    private data class CachedVibratorState(
+        val vibrator: Vibrator,
+        val caps: HapticEffectStrategy.HardwareCapabilities,
+    )
+
+    @Volatile
+    private var cachedVibratorState: CachedVibratorState? = null
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private object Api33Haptics {
+        val hardwareFeedbackAttributes: VibrationAttributes by lazy {
+            VibrationAttributes
+                .Builder()
+                .setUsage(VibrationAttributes.USAGE_HARDWARE_FEEDBACK)
+                .build()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private val legacyAudioAttributes: AudioAttributes by lazy {
+        AudioAttributes
+            .Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+    }
 
     private fun resolveVibrator(context: Context?): Vibrator {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -184,28 +210,59 @@ object InputFeedbackManager {
         return vibrator
     }
 
+    private fun getOrCreateVibratorState(context: Context?): CachedVibratorState {
+        cachedVibratorState?.let { return it }
+        val activeVibrator = resolveVibrator(context)
+        val hasVibrator = runCatching { activeVibrator.hasVibrator() }.getOrDefault(false)
+        val caps =
+            if (!hasVibrator) {
+                HapticEffectStrategy.HardwareCapabilities(hasVibrator = false)
+            } else {
+                val hasAmplitudeControl =
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        runCatching { activeVibrator.hasAmplitudeControl() }.getOrDefault(false)
+                val supportsClickPrimitive =
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        runCatching {
+                            activeVibrator.areAllPrimitivesSupported(
+                                VibrationEffect.Composition.PRIMITIVE_CLICK,
+                            )
+                        }.getOrDefault(false)
+                val supportsClickEffect =
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        runCatching {
+                            activeVibrator.areAllEffectsSupported(VibrationEffect.EFFECT_CLICK) ==
+                                Vibrator.VIBRATION_EFFECT_SUPPORT_YES
+                        }.getOrDefault(false)
+                val supportsHeavyClickEffect =
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        runCatching {
+                            activeVibrator.areAllEffectsSupported(VibrationEffect.EFFECT_HEAVY_CLICK) ==
+                                Vibrator.VIBRATION_EFFECT_SUPPORT_YES
+                        }.getOrDefault(false)
+                HapticEffectStrategy.HardwareCapabilities(
+                    hasVibrator = true,
+                    hasAmplitudeControl = hasAmplitudeControl,
+                    supportsClickPrimitive = supportsClickPrimitive,
+                    supportsClickEffect = supportsClickEffect,
+                    supportsHeavyClickEffect = supportsHeavyClickEffect,
+                )
+            }
+        return CachedVibratorState(activeVibrator, caps).also {
+            cachedVibratorState = it
+        }
+    }
+
     @RequiresApi(Build.VERSION_CODES.O)
-    private fun vibrateTouch(
+    private fun vibrateHardwareFeedback(
         activeVibrator: Vibrator,
         effect: VibrationEffect,
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val attrs =
-                VibrationAttributes
-                    .Builder()
-                    .setUsage(VibrationAttributes.USAGE_TOUCH)
-                    .build()
-            activeVibrator.vibrate(effect, attrs)
+            activeVibrator.vibrate(effect, Api33Haptics.hardwareFeedbackAttributes)
         } else {
             @Suppress("DEPRECATION")
-            val audioAttrs =
-                AudioAttributes
-                    .Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-            @Suppress("DEPRECATION")
-            activeVibrator.vibrate(effect, audioAttrs)
+            activeVibrator.vibrate(effect, legacyAudioAttributes)
         }
     }
 
@@ -221,68 +278,84 @@ object InputFeedbackManager {
         longPress: Boolean = false,
     ) {
         if (!vibrateOnKeyPress) return
-        val duration = vibrationDuration.toLong()
-        val amplitude = vibrationAmplitude
-        val activeVibrator = resolveVibrator(applicationContext ?: view.context)
-        if (!activeVibrator.hasVibrator()) return
-        val supportsAmplitude =
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activeVibrator.hasAmplitudeControl()
+        val state = getOrCreateVibratorState(applicationContext ?: view.context)
+        val plan =
+            HapticEffectStrategy.resolvePlan(
+                sdkInt = Build.VERSION.SDK_INT,
+                durationMs = vibrationDuration.toLong(),
+                amplitude = vibrationAmplitude,
+                longPress = longPress,
+                caps = state.caps,
+            ) ?: return
 
         runCatching {
-            if (duration > 0L) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    val effectiveAmplitude =
-                        if (supportsAmplitude && amplitude in 1..255) {
-                            amplitude
-                        } else {
-                            VibrationEffect.DEFAULT_AMPLITUDE
-                        }
-                    vibrateTouch(
-                        activeVibrator,
-                        VibrationEffect.createOneShot(duration, effectiveAmplitude),
-                    )
-                } else {
-                    @Suppress("DEPRECATION")
-                    activeVibrator.vibrate(duration)
+            when (plan) {
+                is HapticEffectStrategy.HapticPlan.PrimitiveClick -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val effect =
+                            VibrationEffect
+                                .startComposition()
+                                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, plan.scale)
+                                .compose()
+                        vibrateHardwareFeedback(state.vibrator, effect)
+                    }
                 }
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val effect =
-                    if (supportsAmplitude && amplitude in 1..255) {
-                        VibrationEffect.createOneShot(DEFAULT_CLICK_DURATION_MS, amplitude)
-                    } else {
-                        VibrationEffect.createPredefined(
-                            if (longPress) {
+
+                is HapticEffectStrategy.HapticPlan.PredefinedEffect -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val effectId =
+                            if (plan.heavy) {
                                 VibrationEffect.EFFECT_HEAVY_CLICK
                             } else {
                                 VibrationEffect.EFFECT_CLICK
-                            },
-                        )
+                            }
+                        vibrateHardwareFeedback(state.vibrator, VibrationEffect.createPredefined(effectId))
                     }
-                vibrateTouch(activeVibrator, effect)
-            } else {
-                val hfc =
-                    if (longPress) {
-                        HapticFeedbackConstants.LONG_PRESS
-                    } else {
-                        HapticFeedbackConstants.KEYBOARD_TAP
-                    }
-                val performed =
-                    view.performHapticFeedback(hfc, HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING)
-                if (!performed) {
+                }
+
+                is HapticEffectStrategy.HapticPlan.OneShot -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        val effectiveAmplitude =
-                            if (supportsAmplitude && amplitude in 1..255) {
-                                amplitude
+                        val amplitude =
+                            if (plan.amplitude in 1..255) {
+                                plan.amplitude
                             } else {
                                 VibrationEffect.DEFAULT_AMPLITUDE
                             }
-                        vibrateTouch(
-                            activeVibrator,
-                            VibrationEffect.createOneShot(DEFAULT_CLICK_DURATION_MS, effectiveAmplitude),
+                        vibrateHardwareFeedback(
+                            state.vibrator,
+                            VibrationEffect.createOneShot(plan.durationMs, amplitude),
                         )
                     } else {
                         @Suppress("DEPRECATION")
-                        activeVibrator.vibrate(DEFAULT_CLICK_DURATION_MS)
+                        state.vibrator.vibrate(plan.durationMs)
+                    }
+                }
+
+                is HapticEffectStrategy.HapticPlan.ViewHapticFallback -> {
+                    val hfc =
+                        if (plan.longPress) {
+                            HapticFeedbackConstants.LONG_PRESS
+                        } else {
+                            HapticFeedbackConstants.KEYBOARD_TAP
+                        }
+                    val performed =
+                        view.performHapticFeedback(hfc, HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING)
+                    if (!performed) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            val amplitude =
+                                if (plan.fallbackAmplitude in 1..255) {
+                                    plan.fallbackAmplitude
+                                } else {
+                                    VibrationEffect.DEFAULT_AMPLITUDE
+                                }
+                            vibrateHardwareFeedback(
+                                state.vibrator,
+                                VibrationEffect.createOneShot(plan.fallbackDurationMs, amplitude),
+                            )
+                        } else {
+                            @Suppress("DEPRECATION")
+                            state.vibrator.vibrate(plan.fallbackDurationMs)
+                        }
                     }
                 }
             }
@@ -397,6 +470,7 @@ object InputFeedbackManager {
     @MainThread
     fun destroy() {
         resetSpeechRequests()
+        cachedVibratorState = null
         applicationContext = null
         speech.destroy()
         sounds.destroy()
