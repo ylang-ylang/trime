@@ -315,6 +315,7 @@ class VoiceSttClient(
         private var bufferExceededLimit = false
         private val pendingChunks = ArrayDeque<ByteArray>()
         private var latestText: String = ""
+        private var lastNonEmptyText: String = ""
 
         private lateinit var baseUrl: String
         private lateinit var trimmedToken: String
@@ -739,22 +740,28 @@ class VoiceSttClient(
                     synchronized(lock) {
                         if (isTerminalLocked() || generation != currentGeneration) return
                         latestText = event.text
+                        if (event.text.isNotBlank()) {
+                            lastNonEmptyText = event.text
+                        }
                     }
                     listener.onPartialText(event.text, event.stableLen, event.refined)
                 }
 
                 is VoiceProtocol.ServerEvent.Done -> {
                     val finalText: String
+                    val lastPreviewLen: Int
                     val wsToClose: WebSocket?
                     synchronized(lock) {
                         if (isTerminalLocked() || generation != currentGeneration) return
                         state = SessionState.COMPLETED
                         finalText = latestText
+                        lastPreviewLen = lastNonEmptyText.length
                         wsToClose = activeWs
                         activeWs = null
                         timeoutJob?.cancel()
                         timeoutJob = null
                     }
+                    Timber.i("STT WS done (finalLen=%d, lastPreviewLen=%d)", finalText.length, lastPreviewLen)
                     wsToClose?.close(VoiceProtocol.WS_CLOSE_NORMAL, null)
                     scope.cancel()
                     listener.onFinalText(finalText)
@@ -842,7 +849,7 @@ class VoiceSttClient(
                     stopRequested -> {
                         if (recordedPcm.size() > 0) {
                             runFallbackNow = true
-                        } else if (latestText.isNotEmpty()) {
+                        } else if (latestText.isNotBlank() || lastNonEmptyText.isNotBlank()) {
                             // Server sent partial text then dropped after stop with no audio buffer.
                             state = SessionState.COMPLETED
                             timeoutJob?.cancel()
@@ -881,7 +888,7 @@ class VoiceSttClient(
                 }
 
                 else -> {
-                    val text = synchronized(lock) { latestText }
+                    val text = synchronized(lock) { latestText.ifBlank { lastNonEmptyText } }
                     scope.cancel()
                     listener.onFinalText(text)
                 }
@@ -891,6 +898,7 @@ class VoiceSttClient(
         private fun triggerHttpFallback(reason: String) {
             val pcmSnapshot: ByteArray
             val tooLarge: Boolean
+            val fallbackPartial: String
             val wsToClose: WebSocket?
             synchronized(lock) {
                 if (isTerminalLocked() || fallbackAttempted) return
@@ -904,19 +912,31 @@ class VoiceSttClient(
                 timeoutJob = null
                 pcmSnapshot = recordedPcm.toByteArray()
                 tooLarge = bufferExceededLimit
+                fallbackPartial = lastNonEmptyText
             }
             wsToClose?.cancel()
 
             if (pcmSnapshot.isEmpty()) {
-                completeTerminal("")
+                Timber.w("HTTP fallback skipped (empty PCM); completing with fallbackPartialLen=%d", fallbackPartial.length)
+                completeTerminal(fallbackPartial)
                 return
             }
             if (tooLarge || pcmSnapshot.size > VoiceProtocol.MAX_AUDIO_BUFFER_BYTES) {
-                failTerminal(VoiceError.AudioTooLarge("Recorded audio exceeds 6 MiB limit"))
+                if (fallbackPartial.isNotBlank()) {
+                    Timber.w("HTTP fallback audio exceeded limit; salvaging streamed preview (len=%d)", fallbackPartial.length)
+                    completeTerminal(fallbackPartial)
+                } else {
+                    failTerminal(VoiceError.AudioTooLarge("Recorded audio exceeds 6 MiB limit"))
+                }
                 return
             }
 
-            Timber.i("Falling back to HTTP /v1/dictate (%d bytes, reason=%s)", pcmSnapshot.size, reason)
+            Timber.i(
+                "Falling back to HTTP /v1/dictate (%d bytes, fallbackPartialLen=%d, reason=%s)",
+                pcmSnapshot.size,
+                fallbackPartial.length,
+                reason,
+            )
             scope.launch {
                 val permitRes =
                     issuePermit(
@@ -943,7 +963,10 @@ class VoiceSttClient(
                 val httpPermit =
                     permitRes.getOrElse { err ->
                         if (err is CancellationException) return@launch
-                        if (err is PermitHttpException && (err.code == 401 || err.code == 403)) {
+                        if (fallbackPartial.isNotBlank()) {
+                            Timber.w("HTTP fallback permit failed; salvaging streamed preview (len=%d)", fallbackPartial.length)
+                            completeTerminal(fallbackPartial)
+                        } else if (err is PermitHttpException && (err.code == 401 || err.code == 403)) {
                             failTerminal(VoiceError.AuthFailed(err.code, err.message))
                         } else {
                             failTerminal(VoiceError.NetworkError(err.message ?: err.javaClass.simpleName))
@@ -973,11 +996,19 @@ class VoiceSttClient(
 
                 dictateRes.fold(
                     onSuccess = { resp ->
+                        Timber.i(
+                            "HTTP /v1/dictate completed (respLen=%d, fallbackLen=%d)",
+                            resp.text.length,
+                            fallbackPartial.length,
+                        )
                         completeTerminal(resp.text)
                     },
                     onFailure = { err ->
                         if (err is CancellationException) return@launch
-                        if (err is PermitHttpException && (err.code == 401 || err.code == 403)) {
+                        if (fallbackPartial.isNotBlank()) {
+                            Timber.w("HTTP /v1/dictate failed; salvaging streamed preview (len=%d)", fallbackPartial.length)
+                            completeTerminal(fallbackPartial)
+                        } else if (err is PermitHttpException && (err.code == 401 || err.code == 403)) {
                             failTerminal(VoiceError.AuthFailed(err.code, err.message))
                         } else {
                             failTerminal(VoiceError.NetworkError(err.message ?: err.javaClass.simpleName))
