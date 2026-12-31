@@ -297,7 +297,7 @@
     <string name="app_update_install_launch_failed">无法拉起系统安装器</string>
     <string name="voice_input">语音输入</string>
     <string name="voice_server_url">语音服务地址</string>
-    <string name="voice_server_url_hint">填写 Magi 语音服务基址（例如 https://magi.cn.csylang.cn）</string>
+    <string name="voice_server_url_hint">填写语音桥接服务基址（例如 https://voice.cn.csylang.cn）</string>
     <string name="voice_api_token">API Token</string>
     <string name="voice_api_token_hint">用于签发语音识别凭证的 Bearer Token，不会以明文显示或记录到日志。</string>
     <string name="voice_token_not_configured">未配置</string>

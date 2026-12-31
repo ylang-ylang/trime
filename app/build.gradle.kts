@@ -25,8 +25,8 @@ android {
         applicationId = "com.osfans.trime.ylang"
         minSdk = 21
         targetSdk = 37
-        versionCode = 20261115
-        versionName = "3.3.13-ylang.14"
+        versionCode = 20261116
+        versionName = "3.3.13-ylang.15"
 
         multiDexEnabled = true
         buildConfigField("String", "BUILDER", "\"${project.builder}\"")

@@ -13,28 +13,45 @@ import io.kotest.matchers.shouldBe
 class VoicePrefsMigrationTest :
     BehaviorSpec({
         Given("legacy voice server URL migration in AppPrefs") {
-            When("checking legacy stt.cn.csylang.cn URLs vs custom URLs") {
-                Then("it matches legacy host variants and leaves custom endpoints untouched") {
+            When("checking legacy stt/magi host URLs vs new default and custom URLs") {
+                Then("it matches legacy stt and magi variants and leaves voice.cn.csylang.cn and custom endpoints untouched") {
+                    AppPrefs.Voice.DEFAULT_SERVER_URL shouldBe "https://voice.cn.csylang.cn"
+
                     AppPrefs.Voice.isLegacyServerUrl("https://stt.cn.csylang.cn") shouldBe true
                     AppPrefs.Voice.isLegacyServerUrl("https://stt.cn.csylang.cn/") shouldBe true
                     AppPrefs.Voice.isLegacyServerUrl("  HTTPS://STT.CN.CSYLANG.CN/// ") shouldBe true
                     AppPrefs.Voice.isLegacyServerUrl("http://stt.cn.csylang.cn") shouldBe true
                     AppPrefs.Voice.isLegacyServerUrl("stt.cn.csylang.cn") shouldBe true
 
+                    AppPrefs.Voice.isLegacyServerUrl("https://magi.cn.csylang.cn") shouldBe true
+                    AppPrefs.Voice.isLegacyServerUrl("https://magi.cn.csylang.cn/") shouldBe true
+                    AppPrefs.Voice.isLegacyServerUrl("  HTTPS://MAGI.CN.CSYLANG.CN/// ") shouldBe true
+                    AppPrefs.Voice.isLegacyServerUrl("http://magi.cn.csylang.cn") shouldBe true
+                    AppPrefs.Voice.isLegacyServerUrl("magi.cn.csylang.cn") shouldBe true
+
                     AppPrefs.Voice.isLegacyServerUrl(null) shouldBe false
                     AppPrefs.Voice.isLegacyServerUrl("") shouldBe false
-                    AppPrefs.Voice.isLegacyServerUrl("https://magi.cn.csylang.cn") shouldBe false
+                    AppPrefs.Voice.isLegacyServerUrl("https://voice.cn.csylang.cn") shouldBe false
                     AppPrefs.Voice.isLegacyServerUrl("http://192.168.1.20:8080") shouldBe false
                     AppPrefs.Voice.isLegacyServerUrl("https://stt.cn.csylang.cn:8443") shouldBe false
-                    AppPrefs.Voice.isLegacyServerUrl("https://stt.cn.csylang.cn/custom") shouldBe false
+                    AppPrefs.Voice.isLegacyServerUrl("https://magi.cn.csylang.cn:8443") shouldBe false
+                    AppPrefs.Voice.isLegacyServerUrl("https://magi.cn.csylang.cn/custom") shouldBe false
                 }
             }
 
             When("running migrateLegacyVoiceServerUrl against SharedPreferences") {
-                Then("it clears legacy stt host and preserves custom server URLs") {
-                    val legacySp = FakeSharedPreferences(mutableMapOf(AppPrefs.Voice.SERVER_URL to "https://stt.cn.csylang.cn"))
-                    AppPrefs.migrateLegacyVoiceServerUrl(legacySp) shouldBe true
-                    legacySp.contains(AppPrefs.Voice.SERVER_URL) shouldBe false
+                Then("it clears legacy stt and magi hosts and preserves new default and custom server URLs") {
+                    val legacySttSp = FakeSharedPreferences(mutableMapOf(AppPrefs.Voice.SERVER_URL to "https://stt.cn.csylang.cn"))
+                    AppPrefs.migrateLegacyVoiceServerUrl(legacySttSp) shouldBe true
+                    legacySttSp.contains(AppPrefs.Voice.SERVER_URL) shouldBe false
+
+                    val legacyMagiSp = FakeSharedPreferences(mutableMapOf(AppPrefs.Voice.SERVER_URL to "https://magi.cn.csylang.cn/"))
+                    AppPrefs.migrateLegacyVoiceServerUrl(legacyMagiSp) shouldBe true
+                    legacyMagiSp.contains(AppPrefs.Voice.SERVER_URL) shouldBe false
+
+                    val currentSp = FakeSharedPreferences(mutableMapOf(AppPrefs.Voice.SERVER_URL to "https://voice.cn.csylang.cn"))
+                    AppPrefs.migrateLegacyVoiceServerUrl(currentSp) shouldBe false
+                    currentSp.getString(AppPrefs.Voice.SERVER_URL, null) shouldBe "https://voice.cn.csylang.cn"
 
                     val customSp = FakeSharedPreferences(mutableMapOf(AppPrefs.Voice.SERVER_URL to "https://custom.example.com"))
                     AppPrefs.migrateLegacyVoiceServerUrl(customSp) shouldBe false

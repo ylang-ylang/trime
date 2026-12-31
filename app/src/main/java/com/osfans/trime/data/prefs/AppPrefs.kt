@@ -452,13 +452,16 @@ class AppPrefs(
             const val ENABLE_REFINE = "voice_enable_refine"
             const val HOTWORDS = "voice_hotwords"
             const val USE_BUILTIN_VOICE_INPUT = "voice_use_builtin"
-            const val DEFAULT_SERVER_URL = "https://magi.cn.csylang.cn"
+            const val DEFAULT_SERVER_URL = "https://voice.cn.csylang.cn"
 
             private val LEGACY_SERVER_URLS =
                 setOf(
                     "https://stt.cn.csylang.cn",
                     "http://stt.cn.csylang.cn",
                     "stt.cn.csylang.cn",
+                    "https://magi.cn.csylang.cn",
+                    "http://magi.cn.csylang.cn",
+                    "magi.cn.csylang.cn",
                 )
 
             fun isLegacyServerUrl(rawUrl: String?): Boolean {

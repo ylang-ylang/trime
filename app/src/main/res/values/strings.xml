@@ -298,7 +298,7 @@
     <string name="app_update_install_launch_failed">Failed to open system installer</string>
     <string name="voice_input">Voice Input</string>
     <string name="voice_server_url">STT Server URL</string>
-    <string name="voice_server_url_hint">Base URL of Magi voice service (e.g. https://magi.cn.csylang.cn)</string>
+    <string name="voice_server_url_hint">Base URL of Voice Bridge service (e.g. https://voice.cn.csylang.cn)</string>
     <string name="voice_api_token">API Token</string>
     <string name="voice_api_token_hint">Bearer token used to request dictation permits. Never shown in plain text.</string>
     <string name="voice_token_not_configured">Not configured</string>
