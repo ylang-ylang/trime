@@ -106,6 +106,10 @@ class KeyView(
                     setPressedState(false)
                 } else if (isRepeatable) {
                     key.getAction(KeyBehavior.CLICK)?.let { processKeyAction(it, KeyBehavior.CLICK) }
+                } else if (behavior == KeyBehavior.LONG_CLICK) {
+                    key.getAction(KeyBehavior.LONG_CLICK)?.let {
+                        keyboardActionListener.onLongPressReleased(it)
+                    }
                 }
             } else {
                 when (behavior) {
@@ -210,7 +214,7 @@ class KeyView(
             return
         }
 
-        keyboardActionListener.onAction(action)
+        keyboardActionListener.onAction(action, behavior)
 
         val hookArrow = if (keyboardView.hookShiftArrow) {
             when (action.code) {

@@ -136,4 +136,6 @@ class BoardWindowManager(override val di: DI) : DIAware {
     val view: FrameLayout by lazy { context.frameLayout(R.id.input_window) }
 
     fun isAttached(window: BoardWindow) = currentWindow === window
+
+    fun isAttached(windowKey: ResidentWindow.Key) = cachedResidentWindows[windowKey]?.first?.let { currentWindow === it } == true
 }

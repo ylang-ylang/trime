@@ -9,6 +9,7 @@ import com.osfans.trime.ime.bar.QuickBarStateMachine.BooleanKey.CandidateEmpty
 import com.osfans.trime.ime.bar.QuickBarStateMachine.State.Always
 import com.osfans.trime.ime.bar.QuickBarStateMachine.State.Candidate
 import com.osfans.trime.ime.bar.QuickBarStateMachine.State.Tab
+import com.osfans.trime.ime.bar.QuickBarStateMachine.State.Voice
 import com.osfans.trime.util.BuildTransitionEvent
 import com.osfans.trime.util.EventStateMachine
 import com.osfans.trime.util.TransitionBuildBlock
@@ -18,6 +19,7 @@ object QuickBarStateMachine {
         Always,
         Candidate,
         Tab,
+        Voice,
     }
 
     enum class BooleanKey : EventStateMachine.BooleanStateKey {
@@ -34,11 +36,22 @@ object QuickBarStateMachine {
         BarBoardWindowAttached({
             from(Always) transitTo Tab
             from(Candidate) transitTo Tab
+            from(Voice) transitTo Tab
         }),
         WindowDetached({
             // candidate state has higher priority so here it goes first
             from(Tab) transitTo Candidate on (CandidateEmpty to false)
             from(Tab) transitTo Always
+        }),
+        VoiceStarted({
+            from(Always) transitTo Voice
+            from(Candidate) transitTo Voice
+            from(Tab) transitTo Voice
+        }),
+        VoiceStopped({
+            // candidate state has higher priority so here it goes first
+            from(Voice) transitTo Candidate on (CandidateEmpty to false)
+            from(Voice) transitTo Always
         }),
     }
 

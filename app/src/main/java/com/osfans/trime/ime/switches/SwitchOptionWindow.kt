@@ -23,9 +23,8 @@ import com.osfans.trime.ime.bar.ui.ToolButton
 import com.osfans.trime.ime.broadcast.InputBroadcastReceiver
 import com.osfans.trime.ime.core.TrimeInputMethodService
 import com.osfans.trime.ime.dialog.EnabledSchemaPickerDialog
-import com.osfans.trime.ime.voice.VoiceInputWindow
+import com.osfans.trime.ime.voice.VoiceInputDelegate
 import com.osfans.trime.ime.window.BoardWindow
-import com.osfans.trime.ime.window.BoardWindowManager
 import com.osfans.trime.ui.main.settings.ThemePickerDialog
 import com.osfans.trime.util.AppUtils
 import kotlinx.coroutines.launch
@@ -44,7 +43,7 @@ class SwitchOptionWindow(di: DI) :
     InputBroadcastReceiver {
     private val service: TrimeInputMethodService by instance()
     private val rime: RimeSession by instance()
-    private val windowManager: BoardWindowManager by instance()
+    private val voiceInput: VoiceInputDelegate by instance()
     private val scope: ThemeScope by instance()
     private val theme: Theme get() = scope.theme
 
@@ -143,7 +142,7 @@ class SwitchOptionWindow(di: DI) :
                             }
                         }
 
-                        SwitchOptionEntry.Static.Type.VoiceInput -> windowManager.attachWindow(VoiceInputWindow(di))
+                        SwitchOptionEntry.Static.Type.VoiceInput -> voiceInput.triggerVoiceInput()
                     }
 
                     is SwitchOptionEntry.Custom -> {

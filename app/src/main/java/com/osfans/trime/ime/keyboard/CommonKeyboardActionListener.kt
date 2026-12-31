@@ -27,7 +27,7 @@ import com.osfans.trime.ime.core.TrimeInputMethodService
 import com.osfans.trime.ime.dialog.EnabledSchemaPickerDialog
 import com.osfans.trime.ime.switches.SwitchOptionWindow
 import com.osfans.trime.ime.symbol.LiquidWindow
-import com.osfans.trime.ime.voice.VoiceInputWindow
+import com.osfans.trime.ime.voice.VoiceInputDelegate
 import com.osfans.trime.ime.window.BoardWindowManager
 import com.osfans.trime.ui.main.settings.ColorPickerDialog
 import com.osfans.trime.ui.main.settings.SoundEffectPickerDialog
@@ -56,6 +56,7 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
     private val windowManager: BoardWindowManager by instance()
     private val keyboardWindow: KeyboardWindow by instance()
     private val liquidWindow: LiquidWindow by instance()
+    private val voiceInput: VoiceInputDelegate by instance()
 
     private val prefs = AppPrefs.defaultInstance()
 
@@ -120,6 +121,16 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
             }
 
             override fun onAction(action: KeyAction) {
+                onAction(action, KeyBehavior.CLICK)
+            }
+
+            override fun onAction(
+                action: KeyAction,
+                behavior: KeyBehavior,
+            ) {
+                if (voiceInput.interceptKeyAction(action)) return
+
+                val fromLongPress = behavior == KeyBehavior.LONG_CLICK
                 val text = action.getText(KeyboardWindow.currentKeyboard)
                 val shouldHandle = when {
                     action.commit.isNotEmpty() -> {
@@ -140,13 +151,19 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
                         KeyEvent.KEYCODE_SWITCH_CHARSET -> handleSwitchCharset(action)
                         KeyEvent.KEYCODE_EISU -> keyboardWindow.switchKeyboard(action.select)
                         KeyEvent.KEYCODE_LANGUAGE_SWITCH -> handleLanguageSwitch(action)
-                        KeyEvent.KEYCODE_FUNCTION -> handleFunctionCommand(action)
+                        KeyEvent.KEYCODE_FUNCTION -> handleFunctionCommand(action, fromLongPress)
                         KeyEvent.KEYCODE_SETTINGS -> handleSettings(action)
                         KeyEvent.KEYCODE_PROG_RED -> showColorPicker()
                         KeyEvent.KEYCODE_MENU -> showEnabledSchemaPicker()
-                        KeyEvent.KEYCODE_VOICE_ASSIST -> handleVoiceAssist()
+                        KeyEvent.KEYCODE_VOICE_ASSIST -> handleVoiceAssist(fromLongPress)
                         else -> handleDefaultKeyAction(action)
                     }
+                }
+            }
+
+            override fun onLongPressReleased(action: KeyAction) {
+                if (VoiceInputDelegate.isVoiceTriggerAction(action)) {
+                    voiceInput.onSpaceLongPressReleased()
                 }
             }
 
@@ -176,13 +193,16 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
                 }
             }
 
-            private fun handleFunctionCommand(action: KeyAction) {
+            private fun handleFunctionCommand(
+                action: KeyAction,
+                fromLongPress: Boolean,
+            ) {
                 val arg = expandActiveText(action.option)
 
                 when (action.command) {
                     "liquid_keyboard" -> handleLiquidKeyboard(arg)
                     "menu_keyboard" -> windowManager.attachWindow(SwitchOptionWindow(di))
-                    "voice_input" -> windowManager.attachWindow(VoiceInputWindow(di))
+                    "voice_input" -> voiceInput.triggerVoiceInput(fromSpaceLongPress = fromLongPress)
                     "clipboard_window" -> handleClipboardWindow(arg)
                     "set_color_scheme" -> handleColorScheme(arg)
                     "set_theme" -> handleTheme(arg)
@@ -323,9 +343,9 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
                 }
             }
 
-            private fun handleVoiceAssist() {
+            private fun handleVoiceAssist(fromLongPress: Boolean) {
                 if (prefs.voice.useBuiltinVoiceInput.getValue()) {
-                    windowManager.attachWindow(VoiceInputWindow(di))
+                    voiceInput.triggerVoiceInput(fromSpaceLongPress = fromLongPress)
                 } else {
                     switchToVoiceInputMethod()
                 }
@@ -384,6 +404,8 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
                 keyEventCode: Int,
                 metaState: Int,
             ) {
+                if (voiceInput.interceptKeyCode(keyEventCode)) return
+
                 // An uppercase letter key (e.g. from `{x: A}`) is passed to
                 // rime as the uppercase keysym with Shift, matching what a
                 // physical keyboard reports via the unicode char, so that

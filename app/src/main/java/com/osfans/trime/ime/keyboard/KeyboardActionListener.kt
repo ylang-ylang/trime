@@ -17,6 +17,15 @@ interface KeyboardActionListener {
 
     fun onAction(action: KeyAction)
 
+    fun onAction(
+        action: KeyAction,
+        behavior: KeyBehavior,
+    ) {
+        onAction(action)
+    }
+
+    fun onLongPressReleased(action: KeyAction) {}
+
     /**
      * Send a key press to the listener.
      *

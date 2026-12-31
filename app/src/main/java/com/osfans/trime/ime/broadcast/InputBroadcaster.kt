@@ -36,7 +36,14 @@ class InputBroadcaster : InputBroadcastReceiver {
     }
 
     override fun onStartInput(info: EditorInfo) {
-        receivers.forEach { it.onStartInput(info) }
+        onStartInput(info, false)
+    }
+
+    override fun onStartInput(
+        info: EditorInfo,
+        restarting: Boolean,
+    ) {
+        receivers.forEach { it.onStartInput(info, restarting) }
     }
 
     override fun onFinishInputView() {

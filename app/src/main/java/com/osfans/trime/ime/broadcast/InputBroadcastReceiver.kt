@@ -16,6 +16,13 @@ import com.osfans.trime.ime.window.BoardWindow
 interface InputBroadcastReceiver {
     fun onStartInput(info: EditorInfo) {}
 
+    fun onStartInput(
+        info: EditorInfo,
+        restarting: Boolean,
+    ) {
+        onStartInput(info)
+    }
+
     fun onFinishInputView() {}
 
     fun onSelectionUpdate(start: Int, end: Int) {}

@@ -36,6 +36,7 @@ import com.osfans.trime.ime.keyboard.KeyboardPrefs.isLandscapeMode
 import com.osfans.trime.ime.keyboard.KeyboardWindow
 import com.osfans.trime.ime.popup.PopupDelegate
 import com.osfans.trime.ime.symbol.LiquidWindow
+import com.osfans.trime.ime.voice.VoiceInputDelegate
 import com.osfans.trime.ime.window.BoardWindowManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -115,6 +116,7 @@ class InputView(
         bindSingleton { CommonKeyboardActionListener(di) }
         bindSingleton { BoardWindowManager(di) }
         bindSingleton { InputBarDelegate(di) }
+        bindSingleton { VoiceInputDelegate(di) }
         bindSingleton { CompactCandidateDelegate(di) }
         bindSingleton { KeyboardWindow(di) }
         bindSingleton { LiquidWindow(di) }
@@ -126,6 +128,7 @@ class InputView(
     private val preedit: PreeditDelegate by instance()
     private val windowManager: BoardWindowManager by instance()
     private val inputBar: InputBarDelegate by instance()
+    private val voiceInput: VoiceInputDelegate by instance()
     private val keyboardWindow: KeyboardWindow by instance()
     private val liquidWindow: LiquidWindow by instance()
 
@@ -319,7 +322,7 @@ class InputView(
         restarting: Boolean = false,
     ) {
         updateEnterKeyLabel(info)
-        broadcaster.onStartInput(info)
+        broadcaster.onStartInput(info, restarting)
         if (!restarting) {
             windowManager.attachWindow(KeyboardWindow)
         }
@@ -385,6 +388,7 @@ class InputView(
         // cancel the notification job and clear all broadcast receivers,
         // implies that InputView should not be attached again after detached.
         updateWindowViewHeightJob.cancel()
+        voiceInput.cleanup()
         windowManager.detachCurrentWindow()
         popup.root.removeAllViews()
         broadcaster.clear()

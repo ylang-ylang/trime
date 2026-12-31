@@ -39,6 +39,9 @@ import com.osfans.trime.ime.keyboard.CommonKeyboardActionListener
 import com.osfans.trime.ime.keyboard.KeyBehavior
 import com.osfans.trime.ime.keyboard.KeyboardWindow
 import com.osfans.trime.ime.switches.SwitchOptionWindow
+import com.osfans.trime.ime.voice.VoiceBarUi
+import com.osfans.trime.ime.voice.VoiceInlineState
+import com.osfans.trime.ime.voice.VoiceInputDelegate
 import com.osfans.trime.ime.window.BoardWindow
 import com.osfans.trime.ime.window.BoardWindowManager
 import com.osfans.trime.ui.main.ClipEditActivity
@@ -70,6 +73,7 @@ class InputBarDelegate(override val di: DI) :
     private val commonKeyboardActionListener: CommonKeyboardActionListener by instance()
     private val candidate: CompactCandidateDelegate by instance()
     private val rime: RimeSession by instance()
+    private val voiceInput: VoiceInputDelegate by instance()
 
     val themedHeight = theme.style.run { candidateViewHeight + commentHeight }
 
@@ -183,6 +187,17 @@ class InputBarDelegate(override val di: DI) :
         TabUi(context, scope)
     }
 
+    private val voiceBarUi by lazy {
+        VoiceBarUi(
+            ctx = context,
+            scope = scope,
+            isVoiceBarActive = { barStateMachine.currentState == QuickBarStateMachine.State.Voice },
+            onStopOrDone = { voiceInput.stopRecordingAndFinalize() },
+            onCancel = { voiceInput.cancelAndDismiss(clearComposing = true) },
+            onNoticeAction = { voiceInput.onNoticeActionClick() },
+        )
+    }
+
     private val barStateMachine =
         QuickBarStateMachine.new {
             switchUiByState(it)
@@ -233,6 +248,12 @@ class InputBarDelegate(override val di: DI) :
     }
 
     private fun switchUiByState(state: QuickBarStateMachine.State) {
+        view.visibility =
+            if (state == QuickBarStateMachine.State.Voice || !hideQuickBar) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         val index = state.ordinal
         if (view.displayedChild == index) return
         val new = view.getChildAt(index)
@@ -241,7 +262,31 @@ class InputBarDelegate(override val di: DI) :
             tabUi.setTitle("")
             tabUi.removeExternal()
         }
+        if (new != voiceBarUi.root) {
+            voiceBarUi.stopAnimationsAndReset()
+        }
         view.displayedChild = index
+    }
+
+    fun showVoiceBar(state: VoiceBarUi.RenderState) {
+        voiceBarUi.render(state)
+        barStateMachine.push(QuickBarStateMachine.TransitionEvent.VoiceStarted)
+        if (barStateMachine.currentState == QuickBarStateMachine.State.Voice) {
+            view.visibility = View.VISIBLE
+        }
+    }
+
+    fun updateVoiceBar(state: VoiceBarUi.RenderState) {
+        voiceBarUi.render(state)
+    }
+
+    fun updateVoiceAmplitude(level: Float) {
+        voiceBarUi.updateAmplitude(level)
+    }
+
+    fun hideVoiceBar() {
+        voiceBarUi.render(VoiceBarUi.RenderState(mode = VoiceInlineState.IDLE))
+        barStateMachine.push(QuickBarStateMachine.TransitionEvent.VoiceStopped)
     }
 
     val view by lazy {
@@ -262,6 +307,7 @@ class InputBarDelegate(override val di: DI) :
             add(alwaysUi.root, lParams(matchParent, matchParent))
             add(candidateUi.root, lParams(matchParent, matchParent))
             add(tabUi.root, lParams(matchParent, matchParent))
+            add(voiceBarUi.root, lParams(matchParent, matchParent))
 
             evalAlwaysUiState()
             ClipboardHelper.addOnUpdateListener(onClipboardUpdateListener)
@@ -283,6 +329,7 @@ class InputBarDelegate(override val di: DI) :
         // the compact candidate rows live inside candidateUi and re-bind via the delegate
         candidate.refreshColors()
         tabUi.refreshColors()
+        voiceBarUi.refreshColors()
     }
 
     override fun onStartInput(info: EditorInfo) {
