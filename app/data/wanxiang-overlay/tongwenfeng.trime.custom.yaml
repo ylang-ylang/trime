@@ -15,7 +15,7 @@ patch:
   style/symbol_text_size: 10
   style/key_symbol_offset_y: 2
 
-  # 亮色默认主题（与暗色 dark_modern 高度对称的无边框现代灰白层级）
+  # 亮色默认主题（小艺风格无边框现代灰白层级 + 无底框蓝字 Top-1 候选）
   preset_color_schemes/default/dark_scheme: dark_modern
   preset_color_schemes/default/back_color: 0xfff6f7f9
   preset_color_schemes/default/border_color: 0xffdcdfe5
@@ -24,10 +24,10 @@ patch:
   preset_color_schemes/default/candidate_text_color: 0xff1c1e21
   preset_color_schemes/default/comment_text_color: 0xff6e747e
   preset_color_schemes/default/hilited_back_color: 0xfff6f7f9
-  preset_color_schemes/default/hilited_candidate_back_color: 0xff3b6ea5
+  preset_color_schemes/default/hilited_candidate_back_color: 0x00000000
   preset_color_schemes/default/hilited_candidate_button_color: 0xffe2e6ec
-  preset_color_schemes/default/hilited_candidate_text_color: 0xffffffff
-  preset_color_schemes/default/hilited_comment_text_color: 0xffe6eef8
+  preset_color_schemes/default/hilited_candidate_text_color: 0xff0a59f7
+  preset_color_schemes/default/hilited_comment_text_color: 0xff0a59f7
   preset_color_schemes/default/hilited_key_back_color: 0xffdde2ea
   preset_color_schemes/default/hilited_key_symbol_color: 0xff1c1e21
   preset_color_schemes/default/hilited_key_text_color: 0xff1c1e21
@@ -38,14 +38,14 @@ patch:
   preset_color_schemes/default/key_border_color: 0xffdcdfe5
   preset_color_schemes/default/key_symbol_color: 0xff6e747e
   preset_color_schemes/default/key_text_color: 0xff1c1e21
-  preset_color_schemes/default/label_color: 0xff2c5d99
+  preset_color_schemes/default/label_color: 0xff0a59f7
   preset_color_schemes/default/off_key_back_color: 0xffd8dde4
   preset_color_schemes/default/off_key_text_color: 0xff1c1e21
   preset_color_schemes/default/on_key_back_color: 0xffc4cbd6
   preset_color_schemes/default/on_key_text_color: 0xff1c1e21
   preset_color_schemes/default/preview_back_color: 0xffffffff
   preset_color_schemes/default/preview_text_color: 0xff1c1e21
-  preset_color_schemes/default/text_color: 0xff2c5d99
+  preset_color_schemes/default/text_color: 0xff0a59f7
   preset_color_schemes/default/text_back_color: 0xfff6f7f9
   preset_color_schemes/default/bkg: 0xffffffff
   preset_color_schemes/default/tkg: 0xff1c1e21
@@ -56,7 +56,7 @@ patch:
   preset_color_schemes/default/bbs: 0xffd8dde4
   preset_color_schemes/default/tbs: 0xff1c1e21
   preset_color_schemes/default/baoe: 0xffffffff
-  preset_color_schemes/default/taoe: 0xff2c5d99
+  preset_color_schemes/default/taoe: 0xff0a59f7
   preset_color_schemes/default/bh1: 0xffffffff
   preset_color_schemes/default/th1: 0xff1c1e21
   preset_color_schemes/default/bh2: 0xffffffff
@@ -69,58 +69,58 @@ patch:
   preset_color_schemes/default/gnt: 0xff1c1e21
   preset_color_schemes/default/bct0: 0xff1c1e21
 
-  # 暗色标准主题（画布 #161618 / 顶栏 #1c1c1e / 功能键 #27282c / 字母键 #3b3c40）
+  # 暗色标准主题（画布/顶栏 #1A1A1A / 字母键 #4C4E54 / 功能键 #33353A / 蓝字 Top-1 #4D96FF）
   preset_color_schemes/dark_modern:
     name: "暗夜标准"
     light_scheme: default
-    back_color: 0xff1c1c1e
-    border_color: 0xff2c2e33
-    keyboard_back_color: 0xff161618
-    candidate_separator_color: 0xff2c2e33
+    back_color: 0xff1a1a1a
+    border_color: 0xff2e3036
+    keyboard_back_color: 0xff1a1a1a
+    candidate_separator_color: 0xff2e3036
     candidate_text_color: 0xffe6e8ec
-    comment_text_color: 0xff8f96a3
-    hilited_back_color: 0xff1c1c1e
-    hilited_candidate_back_color: 0xff3b6ea5
-    hilited_candidate_button_color: 0xff2e3036
-    hilited_candidate_text_color: 0xffffffff
-    hilited_comment_text_color: 0xffd0d7e2
-    hilited_key_back_color: 0xff52545a
+    comment_text_color: 0xff9ea4b0
+    hilited_back_color: 0xff1a1a1a
+    hilited_candidate_back_color: 0x00000000
+    hilited_candidate_button_color: 0xff33353a
+    hilited_candidate_text_color: 0xff4d96ff
+    hilited_comment_text_color: 0xff4d96ff
+    hilited_key_back_color: 0xff60626a
     hilited_key_symbol_color: 0xffffffff
     hilited_key_text_color: 0xffffffff
-    hilited_off_key_back_color: 0xff3c3e44
+    hilited_off_key_back_color: 0xff43464d
     hilited_off_key_text_color: 0xffffffff
     hilited_text_color: 0xffffffff
-    key_back_color: 0xff3b3c40
-    key_border_color: 0xff2c2e33
-    key_symbol_color: 0xff9a9da6
-    key_text_color: 0xfff2f3f5
-    label_color: 0xff7fb3ff
-    off_key_back_color: 0xff27282c
-    off_key_text_color: 0xffe2e4e9
-    on_key_back_color: 0xff52545a
+    key_back_color: 0xff4c4e54
+    key_border_color: 0xff2e3036
+    key_symbol_color: 0xffb0b5bf
+    key_text_color: 0xfff5f6f8
+    label_color: 0xff3d8bff
+    off_key_back_color: 0xff33353a
+    off_key_text_color: 0xffe6e8ec
+    on_key_back_color: 0xff60626a
     on_key_text_color: 0xffffffff
-    preview_back_color: 0xff52545a
+    preview_back_color: 0xff60626a
     preview_text_color: 0xffffffff
-    text_color: 0xff7fb3ff
-    text_back_color: 0xff1c1c1e
-    bkg: 0xff3b3c40
-    tkg: 0xfff2f3f5
-    benter: 0xff27282c
-    tenter: 0xffe2e4e9
-    bgn: 0xff27282c
-    tgn: 0xffe2e4e9
-    bbs: 0xff27282c
-    tbs: 0xffe2e4e9
-    baoe: 0xff3b3c40
-    taoe: 0xff7fb3ff
-    bh1: 0xff3b3c40
-    th1: 0xfff2f3f5
-    bh2: 0xff3b3c40
-    th2: 0xfff2f3f5
-    bh3: 0xff3b3c40
-    th3: 0xfff2f3f5
-    bh4: 0xff3b3c40
-    th4: 0xfff2f3f5
-    gnb: 0xff27282c
-    gnt: 0xffe2e4e9
+    text_color: 0xff3d8bff
+    text_back_color: 0xff1a1a1a
+    bkg: 0xff4c4e54
+    tkg: 0xfff5f6f8
+    benter: 0xff33353a
+    tenter: 0xffe6e8ec
+    bgn: 0xff33353a
+    tgn: 0xffe6e8ec
+    bbs: 0xff33353a
+    tbs: 0xffe6e8ec
+    baoe: 0xff4c4e54
+    taoe: 0xff3d8bff
+    bh1: 0xff4c4e54
+    th1: 0xfff5f6f8
+    bh2: 0xff4c4e54
+    th2: 0xfff5f6f8
+    bh3: 0xff4c4e54
+    th3: 0xfff5f6f8
+    bh4: 0xff4c4e54
+    th4: 0xfff5f6f8
+    gnb: 0xff33353a
+    gnt: 0xffe6e8ec
     bct0: 0xffe6e8ec

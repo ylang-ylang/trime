@@ -162,6 +162,13 @@ class KeyboardWindow(di: DI) :
         return config
     }
 
+    fun returnToTypingKeyboardIfSymbol() {
+        when (currentKeyboardId) {
+            "symbols" -> switchKeyboard(".default")
+            "symbols_en" -> switchKeyboard("letter")
+        }
+    }
+
     private fun attachKeyboard(target: String) {
         currentKeyboardId = target
         lastKeyboardId = target

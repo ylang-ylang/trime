@@ -26,7 +26,9 @@ import com.osfans.trime.ime.clipboard.ClipboardWindow
 import com.osfans.trime.ime.core.TrimeInputMethodService
 import com.osfans.trime.ime.dialog.EnabledSchemaPickerDialog
 import com.osfans.trime.ime.switches.SwitchOptionWindow
+import com.osfans.trime.ime.symbol.EmojiWindow
 import com.osfans.trime.ime.symbol.LiquidWindow
+import com.osfans.trime.ime.textedit.TextEditWindow
 import com.osfans.trime.ime.voice.VoiceInputDelegate
 import com.osfans.trime.ime.window.BoardWindowManager
 import com.osfans.trime.ui.main.settings.ColorPickerDialog
@@ -149,7 +151,7 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
                 if (shouldHandle) {
                     when (action.code) {
                         KeyEvent.KEYCODE_SWITCH_CHARSET -> handleSwitchCharset(action)
-                        KeyEvent.KEYCODE_EISU -> keyboardWindow.switchKeyboard(action.select)
+                        KeyEvent.KEYCODE_EISU -> handleKeyboardSwitch(action.select)
                         KeyEvent.KEYCODE_LANGUAGE_SWITCH -> handleLanguageSwitch(action)
                         KeyEvent.KEYCODE_FUNCTION -> handleFunctionCommand(action, fromLongPress)
                         KeyEvent.KEYCODE_SETTINGS -> handleSettings(action)
@@ -161,9 +163,24 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
                 }
             }
 
-            override fun onLongPressReleased(action: KeyAction) {
+            override fun onLongPressDragCancelChanged(cancelling: Boolean) {
+                voiceInput.onSpaceLongPressDragCancelChanged(cancelling)
+            }
+
+            override fun onLongPressReleased(
+                action: KeyAction,
+                cancelled: Boolean,
+            ) {
                 if (VoiceInputDelegate.isVoiceTriggerAction(action)) {
-                    voiceInput.onSpaceLongPressReleased()
+                    voiceInput.onSpaceLongPressReleased(cancelled)
+                }
+            }
+
+            private fun handleKeyboardSwitch(select: String) {
+                if (select == "editor") {
+                    windowManager.attachWindow(TextEditWindow(di))
+                } else {
+                    keyboardWindow.switchKeyboard(select)
                 }
             }
 
@@ -201,6 +218,8 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
 
                 when (action.command) {
                     "liquid_keyboard" -> handleLiquidKeyboard(arg)
+                    "emoji_window" -> windowManager.attachWindow(EmojiWindow(di))
+                    "text_edit" -> windowManager.attachWindow(TextEditWindow(di))
                     "menu_keyboard" -> windowManager.attachWindow(SwitchOptionWindow(di))
                     "voice_input" -> voiceInput.triggerVoiceInput(fromSpaceLongPress = fromLongPress)
                     "clipboard_window" -> handleClipboardWindow(arg)
@@ -224,6 +243,10 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
                 // for compatibility
                 if (arg == "剪贴" || arg == "clipboard") {
                     windowManager.attachWindow(ClipboardWindow(di))
+                    return
+                }
+                if (arg.equals("emoji", ignoreCase = true) || arg == "表情") {
+                    windowManager.attachWindow(EmojiWindow(di))
                     return
                 }
                 val liquidTagList = theme.liquidKeyboard.getTagList()

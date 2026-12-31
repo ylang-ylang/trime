@@ -18,7 +18,9 @@ import splitties.views.dsl.recyclerview.recyclerView
 
 class ClipboardPageUi(override val ctx: Context) : Ui {
     val recyclerView = recyclerView {
-        addItemDecoration(SpacesItemDecoration(dp(4)))
+        setPadding(dp(8), dp(6), dp(8), dp(8))
+        clipToPadding = false
+        addItemDecoration(SpacesItemDecoration(dp(6)))
     }
 
     override val root = view(::FrameLayout) {

@@ -34,6 +34,7 @@ import org.kodein.di.instance
 import splitties.views.recyclerview.verticalLayoutManager
 
 class ClipboardWindow(di: DI, private val initialTab: Int = 0) : BoardWindow.BarBoardWindow(di) {
+    override val showTitle: Boolean = false
 
     private val service: TrimeInputMethodService by instance()
     private val windowManager: BoardWindowManager by instance()
@@ -165,6 +166,9 @@ class ClipboardWindow(di: DI, private val initialTab: Int = 0) : BoardWindow.Bar
             adapter = clipboardPagesAdapter
         }
         titleUi.apply {
+            collapseButton.setOnClickListener {
+                windowManager.attachWindow(KeyboardWindow)
+            }
             tabLayout.onConfigureTab(viewPager) { tabUi, position ->
                 configureTab(tabUi, position)
             }
@@ -211,14 +215,22 @@ class ClipboardWindow(di: DI, private val initialTab: Int = 0) : BoardWindow.Bar
         tabUi: InputTabLayout.TabUi,
         position: Int,
     ) {
-        val label =
+        val labelText =
             when (position) {
-                0 -> R.string.clipboard
-                else -> R.string.collection
+                0 -> {
+                    val count = clipboardBeansAdapter.itemCount
+                    if (count > 0) {
+                        context.getString(R.string.clipboard_with_count, count)
+                    } else {
+                        context.getString(R.string.clipboard)
+                    }
+                }
+
+                else -> context.getString(R.string.collection)
             }
         tabUi.label.apply {
-            setText(label)
-            textSize = theme.style.candidateTextSize
+            text = labelText
+            textSize = 15.5f
             setTypeface(theme.fonts.candidate, Typeface.BOLD)
             setTextColor(scope.colors.keyTextColor)
         }
@@ -227,6 +239,13 @@ class ClipboardWindow(di: DI, private val initialTab: Int = 0) : BoardWindow.Bar
     override fun onAttached() {
         wasAttached = true
         clipboardLayout.viewPager.setCurrentItem(initialTab, false)
+        clipboardBeansAdapter.addLoadStateListener {
+            if (wasAttached) {
+                clipboardLayout.titleUi.tabLayout.reconfigureTabs { tabUi, position ->
+                    configureTab(tabUi, position)
+                }
+            }
+        }
         clipboardBeansSubmitJob = service.lifecycleScope.launch {
             clipboardBeansPager.flow.collect {
                 clipboardBeansAdapter.submitData(it)
@@ -240,6 +259,7 @@ class ClipboardWindow(di: DI, private val initialTab: Int = 0) : BoardWindow.Bar
     }
 
     override fun onDetached() {
+        wasAttached = false
         clipboardBeansAdapter.dismissPopupMenu()
         collectionBeansAdapter.dismissPopupMenu()
         clipboardBeansSubmitJob?.cancel()
@@ -248,7 +268,7 @@ class ClipboardWindow(di: DI, private val initialTab: Int = 0) : BoardWindow.Bar
 
     override fun refreshColors() {
         if (!wasAttached) return
-        clipboardLayout.titleUi.deleteAllButton.refreshColors()
+        clipboardLayout.titleUi.refreshColors()
         clipboardLayout.titleUi.tabLayout.reconfigureTabs { tabUi, position ->
             configureTab(tabUi, position)
         }

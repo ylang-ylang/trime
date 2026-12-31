@@ -23,6 +23,7 @@ import com.osfans.trime.core.RimeMessage
 import com.osfans.trime.daemon.RimeSession
 import com.osfans.trime.data.prefs.AppPrefs
 import com.osfans.trime.data.theme.Theme
+import com.osfans.trime.data.theme.ThemeManager
 import com.osfans.trime.data.theme.ThemeScope
 import com.osfans.trime.ime.bar.InputBarDelegate
 import com.osfans.trime.ime.broadcast.EnterKeyDisplayDelegate
@@ -33,9 +34,11 @@ import com.osfans.trime.ime.candidates.popup.PopupCandidatesMode
 import com.osfans.trime.ime.composition.PreeditDelegate
 import com.osfans.trime.ime.keyboard.CommonKeyboardActionListener
 import com.osfans.trime.ime.keyboard.KeyboardPrefs.isLandscapeMode
+import com.osfans.trime.ime.keyboard.KeyboardResizeOverlay
 import com.osfans.trime.ime.keyboard.KeyboardWindow
 import com.osfans.trime.ime.popup.PopupDelegate
 import com.osfans.trime.ime.symbol.LiquidWindow
+import com.osfans.trime.ime.voice.VoiceHoldOverlay
 import com.osfans.trime.ime.voice.VoiceInputDelegate
 import com.osfans.trime.ime.window.BoardWindowManager
 import kotlinx.coroutines.Job
@@ -50,21 +53,27 @@ import splitties.dimensions.dp
 import splitties.views.dsl.constraintlayout.above
 import splitties.views.dsl.constraintlayout.below
 import splitties.views.dsl.constraintlayout.bottomOfParent
+import splitties.views.dsl.constraintlayout.bottomToBottomOf
 import splitties.views.dsl.constraintlayout.centerHorizontally
 import splitties.views.dsl.constraintlayout.centerInParent
 import splitties.views.dsl.constraintlayout.constraintLayout
 import splitties.views.dsl.constraintlayout.endOfParent
+import splitties.views.dsl.constraintlayout.endToEndOf
 import splitties.views.dsl.constraintlayout.endToStartOf
 import splitties.views.dsl.constraintlayout.lParams
+import splitties.views.dsl.constraintlayout.matchConstraints
 import splitties.views.dsl.constraintlayout.startOfParent
 import splitties.views.dsl.constraintlayout.startToEndOf
+import splitties.views.dsl.constraintlayout.startToStartOf
 import splitties.views.dsl.constraintlayout.topOfParent
+import splitties.views.dsl.constraintlayout.topToTopOf
 import splitties.views.dsl.core.add
 import splitties.views.dsl.core.imageView
 import splitties.views.dsl.core.matchParent
 import splitties.views.dsl.core.view
 import splitties.views.dsl.core.wrapContent
 import splitties.views.imageDrawable
+import kotlin.math.roundToInt
 
 /**
  * Successor of the old InputRoot
@@ -116,6 +125,7 @@ class InputView(
         bindSingleton { CommonKeyboardActionListener(di) }
         bindSingleton { BoardWindowManager(di) }
         bindSingleton { InputBarDelegate(di) }
+        bindSingleton { VoiceHoldOverlay(themedContext, scope) }
         bindSingleton { VoiceInputDelegate(di) }
         bindSingleton { CompactCandidateDelegate(di) }
         bindSingleton { KeyboardWindow(di) }
@@ -128,9 +138,33 @@ class InputView(
     private val preedit: PreeditDelegate by instance()
     private val windowManager: BoardWindowManager by instance()
     private val inputBar: InputBarDelegate by instance()
+    private val voiceHoldOverlay: VoiceHoldOverlay by instance()
     private val voiceInput: VoiceInputDelegate by instance()
     private val keyboardWindow: KeyboardWindow by instance()
     private val liquidWindow: LiquidWindow by instance()
+
+    private var lastKeyboardHeightPx: Int = 0
+
+    private val keyboardResizeOverlay by lazy {
+        KeyboardResizeOverlay(
+            ctx = themedContext,
+            onPreviewHeightPx = { px ->
+                windowManager.view.updateLayoutParams {
+                    height = px
+                }
+            },
+            onRestoreHeightPx = {
+                if (lastKeyboardHeightPx > 0) {
+                    windowManager.view.updateLayoutParams {
+                        height = lastKeyboardHeightPx
+                    }
+                }
+            },
+            onCommitScale = { scale ->
+                ThemeManager.prefs.keyboardHeightScale.setValue(scale)
+            },
+        )
+    }
 
     private val candidatesMode by AppPrefs.defaultInstance().candidates.mode
 
@@ -174,8 +208,14 @@ class InputView(
         popup.refreshColors()
         keyboardWindow.refreshColors()
         inputBar.refreshColors()
+        voiceHoldOverlay.refreshColors()
         preedit.refreshColors()
         windowManager.refreshColors()
+    }
+
+    fun showKeyboardResizeOverlay() {
+        val currentH = windowManager.view.height.takeIf { it > 0 } ?: lastKeyboardHeightPx
+        keyboardResizeOverlay.show(currentH)
     }
 
     init {
@@ -230,6 +270,15 @@ class InputView(
                     },
                 )
                 add(
+                    voiceHoldOverlay.root,
+                    lParams(matchConstraints, matchConstraints) {
+                        topToTopOf(windowManager.view)
+                        bottomToBottomOf(windowManager.view)
+                        startToStartOf(windowManager.view)
+                        endToEndOf(windowManager.view)
+                    },
+                )
+                add(
                     bottomPaddingSpace,
                     lParams {
                         startToEndOf(leftPaddingSpace)
@@ -237,13 +286,27 @@ class InputView(
                         bottomOfParent()
                     },
                 )
+                add(
+                    keyboardResizeOverlay.root,
+                    lParams(matchConstraints, matchConstraints) {
+                        topOfParent()
+                        bottomToBottomOf(windowManager.view)
+                        startOfParent()
+                        endOfParent()
+                    },
+                )
             }
 
         updateWindowViewHeightJob =
             service.lifecycleScope.launch {
                 keyboardWindow.currentKeyboardHeight.collect {
+                    lastKeyboardHeightPx = it
                     windowManager.view.updateLayoutParams {
                         height = it
+                    }
+                    // Keep bottom keyboard row (row 4 including held Spacebar) uncovered by the hold card.
+                    voiceHoldOverlay.root.updateLayoutParams<LayoutParams> {
+                        bottomMargin = (it * 0.255f).roundToInt() + dp(2)
                     }
                 }
             }
@@ -324,11 +387,13 @@ class InputView(
         updateEnterKeyLabel(info)
         broadcaster.onStartInput(info, restarting)
         if (!restarting) {
+            keyboardResizeOverlay.dismissWithoutSaving()
             windowManager.attachWindow(KeyboardWindow)
         }
     }
 
     fun finishInput() {
+        keyboardResizeOverlay.dismissWithoutSaving()
         broadcaster.onFinishInputView()
     }
 
@@ -388,6 +453,7 @@ class InputView(
         // cancel the notification job and clear all broadcast receivers,
         // implies that InputView should not be attached again after detached.
         updateWindowViewHeightJob.cancel()
+        keyboardResizeOverlay.dismissWithoutSaving()
         voiceInput.cleanup()
         windowManager.detachCurrentWindow()
         popup.root.removeAllViews()

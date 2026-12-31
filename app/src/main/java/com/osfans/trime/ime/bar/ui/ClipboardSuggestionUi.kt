@@ -5,6 +5,7 @@
 package com.osfans.trime.ime.bar.ui
 
 import android.content.Context
+import android.graphics.Color
 import android.text.TextUtils
 import com.osfans.trime.R
 import com.osfans.trime.data.theme.ThemeScope
@@ -88,9 +89,12 @@ class ClipboardSuggestionUi(
             )
         }
 
+    private fun suggestionRippleColor(): Int = scope.colors.hilitedCandidateBackColor.takeIf { Color.alpha(it) > 32 }
+        ?: scope.colors.hilitedCandidateButtonColor
+
     val suggestionView = GestureFrame(ctx).apply {
         add(layout, lParams(matchParent, matchParent))
-        background = rippleDrawable(scope.colors.hilitedCandidateBackColor)
+        background = rippleDrawable(suggestionRippleColor())
     }
 
     override val root =
@@ -113,6 +117,6 @@ class ClipboardSuggestionUi(
         text.setTextColor(scope.colors.candidateTextColor)
         dismiss.imageDrawable?.setTint(scope.colors.candidateTextColor)
         suggestionView.background =
-            rippleDrawable(scope.colors.hilitedCandidateBackColor)
+            rippleDrawable(suggestionRippleColor())
     }
 }

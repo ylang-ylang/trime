@@ -348,4 +348,27 @@
     <string name="voice_error_network_generic">网络异常</string>
     <string name="voice_error_recorder">录音异常：%1$s</string>
     <string name="voice_error_unknown">未知错误</string>
+    <string name="voice_hold_listening_header">正在聆听 · %1$s</string>
+    <string name="voice_hold_hint_default">松手立即上屏 · 上滑取消</string>
+    <string name="voice_hold_release_to_cancel">松手取消语音输入</string>
+    <string name="text_edit_title">文本编辑</string>
+    <string name="text_edit_collapse">收起</string>
+    <string name="text_edit_select">选择</string>
+    <string name="text_edit_select_all">全选</string>
+    <string name="text_edit_copy">复制</string>
+    <string name="text_edit_paste">粘贴</string>
+    <string name="text_edit_backspace">退格</string>
+    <string name="toolbox_tab_general">常用</string>
+    <string name="toolbox_tab_switches">开关</string>
+    <string name="toolbox_theme_color">主题配色</string>
+    <string name="toolbox_all_settings">全部设置</string>
+    <string name="emoji_tab_emoji">表情</string>
+    <string name="symbol_back">返回</string>
+    <string name="symbol_lock_toggle">锁定符号面板</string>
+    <string name="keyboard_resize_title">键盘高度</string>
+    <string name="keyboard_resize_reset">重置高度</string>
+    <string name="keyboard_resize_confirm">确定高度</string>
+    <string name="keyboard_resize_percent">%1$d%%</string>
+    <string name="clipboard_clear_action">清空</string>
+    <string name="clipboard_with_count">剪贴板 (%1$d)</string>
 </resources>

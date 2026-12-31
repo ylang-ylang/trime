@@ -58,6 +58,7 @@ open class GestureFrame(context: Context) : FrameLayout(context) {
     var onRelease: ((behavior: KeyBehavior, longPress: Boolean) -> Unit)? = null
     var onCancel: (() -> Unit)? = null
     var onMove: ((x: Float, y: Float, longPress: Boolean) -> Unit)? = null
+    var onLongPressDrag: ((dx: Float, dy: Float) -> Unit)? = null
     var onSwipe: ((behavior: KeyBehavior) -> Unit)? = null
 
     var isRepeatable = false
@@ -117,6 +118,9 @@ open class GestureFrame(context: Context) : FrameLayout(context) {
                 val dy = y - startY
 
                 onMove?.invoke(x, y, isLongPressed)
+                if (isLongPressed) {
+                    onLongPressDrag?.invoke(dx, dy)
+                }
 
                 if ((isSlideCursor || isSlideDelete) && onSlide != null && !isLongPressed && swipeTravel > 0) {
                     if (!slideActivated) {

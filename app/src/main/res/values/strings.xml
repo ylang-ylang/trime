@@ -349,4 +349,27 @@
     <string name="voice_error_network_generic">Network error</string>
     <string name="voice_error_recorder">Microphone error: %1$s</string>
     <string name="voice_error_unknown">Unknown error</string>
+    <string name="voice_hold_listening_header">Listening · %1$s</string>
+    <string name="voice_hold_hint_default">Release to insert · Slide up to cancel</string>
+    <string name="voice_hold_release_to_cancel">Release to cancel voice input</string>
+    <string name="text_edit_title">Text Editing</string>
+    <string name="text_edit_collapse">Collapse</string>
+    <string name="text_edit_select">Select</string>
+    <string name="text_edit_select_all">Select All</string>
+    <string name="text_edit_copy">Copy</string>
+    <string name="text_edit_paste">Paste</string>
+    <string name="text_edit_backspace">Backspace</string>
+    <string name="toolbox_tab_general">General</string>
+    <string name="toolbox_tab_switches">Switches</string>
+    <string name="toolbox_theme_color">Theme</string>
+    <string name="toolbox_all_settings">Settings</string>
+    <string name="emoji_tab_emoji">Emoji</string>
+    <string name="symbol_back">Back</string>
+    <string name="symbol_lock_toggle">Lock symbol panel</string>
+    <string name="keyboard_resize_title">Resize</string>
+    <string name="keyboard_resize_reset">Reset height</string>
+    <string name="keyboard_resize_confirm">Confirm height</string>
+    <string name="keyboard_resize_percent">%1$d%%</string>
+    <string name="clipboard_clear_action">Clear</string>
+    <string name="clipboard_with_count">Clipboard (%1$d)</string>
 </resources>

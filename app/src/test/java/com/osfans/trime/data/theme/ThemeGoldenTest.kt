@@ -56,11 +56,13 @@ class ThemeGoldenTest :
                     enterLabel.default shouldBe "ic@keyboard_return"
                 }
 
-                Then("all 50 preset keyboards are decoded") {
-                    theme.presetKeyboards.size shouldBe 50
+                Then("all 51 preset keyboards are decoded") {
+                    theme.presetKeyboards.size shouldBe 51
                     theme.presetKeyboards shouldContainKey "default"
                     theme.presetKeyboards shouldContainKey "letter"
                     theme.presetKeyboards shouldContainKey "number"
+                    theme.presetKeyboards shouldContainKey "symbols"
+                    theme.presetKeyboards shouldContainKey "symbols_en"
                     theme.presetKeyboards shouldContainKey "bqrw1"
                 }
 
@@ -107,7 +109,43 @@ class ThemeGoldenTest :
                     letter.asciiMode shouldBe 1
                     letter.resetAsciiMode shouldBe true
                     letter.labelTransform shouldBe TextKeyboard.LabelTransform.UPPERCASE
-                    letter.keys shouldBe keyboard.keys
+                    letter.keys.size shouldBe keyboard.keys.size
+                    letter.keys.dropLast(7) shouldBe keyboard.keys.dropLast(7)
+                    val letterBottom = letter.keys.takeLast(7)
+                    letterBottom.map { it.width }.sum() shouldBe 100f
+                    letterBottom[0].click shouldBe KeyActionToken.Plain("Keyboard_symbol_key_en")
+                    letterBottom[2].label shouldBe ","
+                    letterBottom[4].label shouldBe "."
+                }
+
+                Then("number, symbols, symbols_en, and curated liquid_keyboard match Xiaoyi layout geometry") {
+                    val number = theme.presetKeyboards.getValue("number")
+                    number.keys.size shouldBe 20
+                    for (row in 0 until 4) {
+                        number.keys.subList(row * 5, (row + 1) * 5).map { it.width } shouldBe
+                            listOf(16f, 22f, 22f, 22f, 18f)
+                    }
+
+                    val symbols = theme.presetKeyboards.getValue("symbols")
+                    val symbolsEn = theme.presetKeyboards.getValue("symbols_en")
+                    symbols.keys.size shouldBe symbolsEn.keys.size
+                    symbols.keys.takeLast(5).map { it.width }.sum() shouldBe 100f
+                    symbolsEn.keys.takeLast(5).map { it.width }.sum() shouldBe 100f
+
+                    theme.liquidKeyboard.getTagList().map { it.label } shouldBe listOf(
+                        "常用",
+                        "中文",
+                        "英文",
+                        "网址",
+                        "数学",
+                        "序号",
+                        "特殊",
+                        "单位",
+                        "拼音",
+                        "音标",
+                        "希腊",
+                        "日文",
+                    )
                 }
 
                 Then("all 46 color schemes are decoded, with the default scheme intact") {
@@ -256,6 +294,8 @@ class ThemeGoldenTest :
                     light["keyboard_back_color"] shouldBe "0xffeceff3"
                     light["back_color"] shouldBe "0xfff6f7f9"
                     light["key_back_color"] shouldBe "0xffffffff"
+                    light["hilited_candidate_back_color"] shouldBe "0x00000000"
+                    light["hilited_candidate_text_color"] shouldBe "0xff0a59f7"
                     light["bgn"] shouldBe "0xffd8dde4"
                     light["benter"] shouldBe "0xffd8dde4"
 
@@ -263,11 +303,13 @@ class ThemeGoldenTest :
                     val dark = theme.presetColorSchemes.getValue("dark_modern")
                     dark["name"] shouldBe "暗夜标准"
                     dark["light_scheme"] shouldBe "default"
-                    dark["keyboard_back_color"] shouldBe "0xff161618"
-                    dark["back_color"] shouldBe "0xff1c1c1e"
-                    dark["key_back_color"] shouldBe "0xff3b3c40"
-                    dark["bgn"] shouldBe "0xff27282c"
-                    dark["benter"] shouldBe "0xff27282c"
+                    dark["keyboard_back_color"] shouldBe "0xff1a1a1a"
+                    dark["back_color"] shouldBe "0xff1a1a1a"
+                    dark["key_back_color"] shouldBe "0xff4c4e54"
+                    dark["hilited_candidate_back_color"] shouldBe "0x00000000"
+                    dark["hilited_candidate_text_color"] shouldBe "0xff4d96ff"
+                    dark["bgn"] shouldBe "0xff33353a"
+                    dark["benter"] shouldBe "0xff33353a"
                 }
             }
         }

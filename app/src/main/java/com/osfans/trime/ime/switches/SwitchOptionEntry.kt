@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2015 - 2025 Rime community
+ * SPDX-FileCopyrightText: 2015 - 2026 Rime community
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
@@ -16,12 +16,16 @@ sealed class SwitchOptionEntry(
 ) {
     class Static(label: String, icon: Int, val type: Type) : SwitchOptionEntry(label, icon) {
         enum class Type {
+            TextEdit,
+            Clipboard,
+            Emoji,
+            KeyboardResize,
+            VoiceInput,
+            ThemeList,
+            AppUpdate,
+            Settings,
             SchemaList,
             UpdateConfig,
-            AppUpdate,
-            Keyboard,
-            ThemeList,
-            VoiceInput,
         }
     }
 

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2015 - 2024 Rime community
+// SPDX-FileCopyrightText: 2015 - 2026 Rime community
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -6,21 +6,23 @@ package com.osfans.trime.ime.symbol
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Typeface
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import androidx.core.graphics.ColorUtils
 import androidx.recyclerview.widget.RecyclerView
 import com.chad.library.adapter4.BaseQuickAdapter
-import com.osfans.trime.data.theme.Theme
 import com.osfans.trime.data.theme.ThemeScope
 import com.osfans.trime.data.theme.model.LiquidKeyboard
-import com.osfans.trime.ime.keyboard.GestureFrame
-import com.osfans.trime.util.roundedRippleDrawable
+import com.osfans.trime.util.rippleDrawable
 import splitties.dimensions.dp
 import splitties.views.dsl.core.Ui
 import splitties.views.dsl.core.add
 import splitties.views.dsl.core.lParams
 import splitties.views.dsl.core.matchParent
 import splitties.views.dsl.core.textView
-import splitties.views.dsl.core.view
+import splitties.views.dsl.core.verticalLayout
 import splitties.views.dsl.core.wrapContent
 import splitties.views.dsl.recyclerview.recyclerView
 import splitties.views.gravityCenter
@@ -31,31 +33,25 @@ class LiquidTabsUi(
     override val ctx: Context,
     private val scope: ThemeScope,
 ) : Ui {
-    private val theme: Theme get() = scope.theme
-
     inner class TabUi : Ui {
         override val ctx = this@LiquidTabsUi.ctx
-        private val cornerRadius = ctx.dp(theme.style.candidateCornerRadius)
 
         val text =
             textView {
-                textSize = theme.style.candidateTextSize
-                typeface = theme.fonts.candidate
-                setTextColor(scope.colors.candidateTextColor)
+                textSize = 15f
+                isSingleLine = true
+                gravity = gravityCenter
+                horizontalPadding = dp(12)
             }
 
+        private val underline = View(ctx)
+
         override val root =
-            view(::GestureFrame) {
-                minimumWidth = dp(40)
-                add(
-                    text,
-                    lParams {
-                        gravity = gravityCenter
-                        horizontalPadding = dp(theme.style.candidatePadding)
-                    },
-                )
-                background =
-                    roundedRippleDrawable(scope.colors.hilitedCandidateBackColor, cornerRadius)
+            verticalLayout {
+                gravity = Gravity.CENTER_HORIZONTAL
+                minimumWidth = dp(48)
+                add(text, lParams(wrapContent, 0, weight = 1f))
+                add(underline, lParams(dp(26), dp(3)))
             }
 
         fun setText(str: String) {
@@ -63,13 +59,13 @@ class LiquidTabsUi(
         }
 
         fun setActive(active: Boolean) {
-            val color =
-                if (active) scope.colors.hilitedCandidateTextColor else scope.colors.candidateTextColor
-            val contentColor =
-                if (active) scope.colors.hilitedCandidateBackColor else Color.TRANSPARENT
-            text.setTextColor(color)
-            root.background =
-                roundedRippleDrawable(scope.colors.hilitedCandidateBackColor, cornerRadius, contentColor)
+            val dark = isDarkTheme()
+            val accent = if (dark) DARK_ACCENT_BLUE else LIGHT_ACCENT_BLUE
+            val inactive = if (dark) DARK_INACTIVE else LIGHT_INACTIVE
+            text.setTextColor(if (active) accent else inactive)
+            text.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            underline.setBackgroundColor(if (active) accent else Color.TRANSPARENT)
+            root.background = rippleDrawable(ColorUtils.setAlphaComponent(accent, 28))
         }
     }
 
@@ -110,8 +106,9 @@ class LiquidTabsUi(
 
             fun activateTab(position: Int) {
                 if (position == selected) return
-                notifyItemChanged(selected)
+                val prev = selected
                 selected = position
+                if (prev >= 0) notifyItemChanged(prev)
                 notifyItemChanged(position)
             }
         }.apply {
@@ -142,8 +139,26 @@ class LiquidTabsUi(
         onTabClick = listener
     }
 
-    /** Restyles the tabs after a scheme switch; rows re-apply colors on rebind. */
     fun refreshColors() {
         adapter.notifyDataSetChanged()
+    }
+
+    private fun isDarkTheme(): Boolean {
+        val bg =
+            runCatching { scope.colors.keyboardBackground }
+                .getOrNull()
+                ?.takeIf { Color.alpha(it) > 32 }
+                ?: runCatching { scope.colors.backColor }
+                    .getOrNull()
+                    ?.takeIf { Color.alpha(it) > 32 }
+                ?: Color.WHITE
+        return ColorUtils.calculateLuminance(ColorUtils.setAlphaComponent(bg, 255)) < 0.35
+    }
+
+    companion object {
+        private const val LIGHT_ACCENT_BLUE = 0xFF0A59F7.toInt()
+        private const val DARK_ACCENT_BLUE = 0xFF4D96FF.toInt()
+        private const val LIGHT_INACTIVE = 0xFF454952.toInt()
+        private const val DARK_INACTIVE = 0xFFB5BAC4.toInt()
     }
 }

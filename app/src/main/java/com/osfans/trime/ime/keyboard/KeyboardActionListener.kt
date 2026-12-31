@@ -24,7 +24,12 @@ interface KeyboardActionListener {
         onAction(action)
     }
 
-    fun onLongPressReleased(action: KeyAction) {}
+    fun onLongPressDragCancelChanged(cancelling: Boolean) {}
+
+    fun onLongPressReleased(
+        action: KeyAction,
+        cancelled: Boolean = false,
+    ) {}
 
     /**
      * Send a key press to the listener.

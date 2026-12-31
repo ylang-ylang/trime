@@ -39,10 +39,12 @@ import org.kodein.di.instance
 import timber.log.Timber
 
 /**
- * Singleton coordinator for inline streaming voice input hosted inside [InputBarDelegate].
- *
- * Keeps [KeyboardWindow] visible and interactive underneath at all times, supports instant
- * keypress handoff without leaving the keyboard, and never traps the user in a modal view.
+ * Singleton coordinator for voice input supporting two complementary UX modes:
+ * 1. **Spacebar press-and-hold (`fromSpaceLongPress = true`)**: displays the Xiaoyi-style
+ *    floating [VoiceHoldOverlay] over rows 1–3 while keeping the held Spacebar + top bar visible;
+ *    releasing immediately finalizes & commits (or cancels if dragged upward).
+ * 2. **Top-bar Mic / Toolbox tap (`fromSpaceLongPress = false`)**: displays the compact 40dp
+ *    inline [VoiceBarUi] inside [InputBarDelegate] with hands-free `"tap"` auto-segmentation.
  */
 class VoiceInputDelegate(override val di: DI) :
     DIAware,
@@ -52,6 +54,7 @@ class VoiceInputDelegate(override val di: DI) :
     private val rime: RimeSession by instance()
     private val windowManager: BoardWindowManager by instance()
     private val inputBar: InputBarDelegate by instance()
+    private val holdOverlay: VoiceHoldOverlay by instance()
 
     private val voicePrefs = AppPrefs.defaultInstance().voice
 
@@ -63,6 +66,8 @@ class VoiceInputDelegate(override val di: DI) :
 
     private var destroyed = false
     private var startedFromSpaceLongPress = false
+    private var usingHoldOverlay = false
+    private var holdDragCancelling = false
     private var voiceComposingActive = false
     private var canUpdateEditorComposing = false
     private var fallbackBuffering = false
@@ -76,6 +81,7 @@ class VoiceInputDelegate(override val di: DI) :
 
     private var timerJob: Job? = null
     private var noticeDismissJob: Job? = null
+    private var finalizingBarDelayJob: Job? = null
     private var recorder: VoiceRecorder? = null
     private var sttSession: VoiceSttClient.StreamSession? = null
 
@@ -105,11 +111,32 @@ class VoiceInputDelegate(override val di: DI) :
         }
     }
 
-    fun onSpaceLongPressReleased() {
+    fun onSpaceLongPressDragCancelChanged(cancelling: Boolean) {
+        if (destroyed || !usingHoldOverlay) return
+        if (holdDragCancelling == cancelling) return
+        holdDragCancelling = cancelling
+        renderHoldOverlay()
+    }
+
+    fun onSpaceLongPressReleased(cancelled: Boolean = false) {
         if (destroyed) return
-        val isHoldMode = voicePrefs.mode.getValue() == AppPrefs.Voice.Mode.HOLD
-        if (VoiceInlineDecision.decideSpaceLongPressRelease(uiState, startedFromSpaceLongPress, isHoldMode)) {
-            stopRecordingAndFinalize()
+        val effectiveCancelled = cancelled || holdDragCancelling
+        when (
+            VoiceInlineDecision.decideSpaceLongPressRelease(
+                state = uiState,
+                startedFromSpaceLongPress = startedFromSpaceLongPress,
+                cancelled = effectiveCancelled,
+            )
+        ) {
+            VoiceInlineDecision.HoldReleaseDecision.NONE -> Unit
+
+            VoiceInlineDecision.HoldReleaseDecision.CANCEL -> {
+                cancelAndDismiss(clearComposing = true)
+            }
+
+            VoiceInlineDecision.HoldReleaseDecision.FINALIZE -> {
+                stopRecordingAndFinalize(fromHoldRelease = true)
+            }
         }
     }
 
@@ -125,16 +152,28 @@ class VoiceInputDelegate(override val di: DI) :
         return applyKeyInterception(isVoiceTrigger = isVoiceTrigger, isBackspace = isBackspace)
     }
 
-    fun stopRecordingAndFinalize() {
+    fun stopRecordingAndFinalize(fromHoldRelease: Boolean = false) {
         if (destroyed) return
         if (uiState != VoiceInlineState.CONNECTING && uiState != VoiceInlineState.LISTENING) return
 
+        val wasHoldOverlay = usingHoldOverlay
         startedFromSpaceLongPress = false
+        usingHoldOverlay = false
+        holdDragCancelling = false
+        holdOverlay.hide()
+
         val currentRecorder = recorder
         recorder = null
         timerJob?.cancel()
         timerJob = null
-        updateStateAndRender(VoiceInlineState.FINALIZING)
+        uiState = VoiceInlineState.FINALIZING
+
+        if (fromHoldRelease && wasHoldOverlay) {
+            // Avoid top-bar flicker for fast <150ms finalizations; only show finalizing bar if slower.
+            scheduleDelayedFinalizingBar(activeSessionToken)
+        } else {
+            inputBar.showVoiceBar(currentRenderState())
+        }
 
         val session = sttSession
         if (session == null) {
@@ -154,6 +193,7 @@ class VoiceInputDelegate(override val di: DI) :
     fun cancelAndDismiss(clearComposing: Boolean = true) {
         if (!uiState.isActive) return
         cancelNoticeAutoDismiss()
+        cancelFinalizingBarDelay()
         stopAndResetSession(clearComposing = clearComposing)
         exitToIdle()
     }
@@ -216,11 +256,15 @@ class VoiceInputDelegate(override val di: DI) :
         if (destroyed) return
         destroyed = true
         cancelNoticeAutoDismiss()
+        cancelFinalizingBarDelay()
+        holdOverlay.hide()
         stopAndResetSession(clearComposing = true)
         uiState = VoiceInlineState.IDLE
         latestText = ""
         latestStableLen = 0
         startedFromSpaceLongPress = false
+        usingHoldOverlay = false
+        holdDragCancelling = false
         voiceScope.cancel()
     }
 
@@ -269,6 +313,7 @@ class VoiceInputDelegate(override val di: DI) :
     private fun commitInterimAndDismiss() {
         val textToCommit = latestText
         cancelNoticeAutoDismiss()
+        cancelFinalizingBarDelay()
         voiceComposingActive = false
         if (textToCommit.isNotBlank()) {
             service.commitText(textToCommit)
@@ -279,6 +324,7 @@ class VoiceInputDelegate(override val di: DI) :
 
     private fun startOrGuide(fromSpaceLongPress: Boolean) {
         cancelNoticeAutoDismiss()
+        cancelFinalizingBarDelay()
 
         if (TrimeApplication.getInstance().isDirectBootMode) {
             showNotice(
@@ -341,6 +387,8 @@ class VoiceInputDelegate(override val di: DI) :
 
         stopAndResetSession(clearComposing = true)
         startedFromSpaceLongPress = fromSpaceLongPress
+        usingHoldOverlay = fromSpaceLongPress
+        holdDragCancelling = false
 
         val tokenId = ++activeSessionToken
         latestText = ""
@@ -350,7 +398,7 @@ class VoiceInputDelegate(override val di: DI) :
         canUpdateEditorComposing = false
 
         val apiToken = voicePrefs.apiToken.getValue()
-        val mode = voicePrefs.mode.getValue().wireValue
+        val mode = VoiceInlineDecision.resolveSessionWireMode(fromSpaceLongPress)
         val enableRefine = voicePrefs.enableRefine.getValue()
         val hotwords = VoiceProtocol.parseHotwords(voicePrefs.hotwords.getValue())
 
@@ -385,7 +433,7 @@ class VoiceInputDelegate(override val di: DI) :
                             uiState = VoiceInlineState.LISTENING
                         }
                         if (uiState == VoiceInlineState.LISTENING) {
-                            renderBar()
+                            renderActiveUi()
                         }
                         if (canUpdateEditorComposing && text.isNotEmpty()) {
                             voiceComposingActive = true
@@ -401,7 +449,7 @@ class VoiceInputDelegate(override val di: DI) :
                             uiState = VoiceInlineState.LISTENING
                         }
                         if (uiState == VoiceInlineState.LISTENING) {
-                            renderBar()
+                            renderActiveUi()
                         }
                     }
                 }
@@ -409,7 +457,10 @@ class VoiceInputDelegate(override val di: DI) :
                 override fun onFinalizing() {
                     postMain(tokenId) {
                         if (uiState == VoiceInlineState.CONNECTING || uiState == VoiceInlineState.LISTENING) {
-                            updateStateAndRender(VoiceInlineState.FINALIZING)
+                            usingHoldOverlay = false
+                            holdOverlay.hide()
+                            uiState = VoiceInlineState.FINALIZING
+                            inputBar.showVoiceBar(currentRenderState())
                         }
                     }
                 }
@@ -437,8 +488,12 @@ class VoiceInputDelegate(override val di: DI) :
                 },
                 onAmplitude = { level ->
                     postMain(tokenId) {
-                        if (uiState == VoiceInlineState.LISTENING) {
-                            inputBar.updateVoiceAmplitude(level)
+                        if (uiState == VoiceInlineState.LISTENING || (usingHoldOverlay && uiState == VoiceInlineState.CONNECTING)) {
+                            if (usingHoldOverlay) {
+                                holdOverlay.updateAmplitude(level)
+                            } else if (uiState == VoiceInlineState.LISTENING) {
+                                inputBar.updateVoiceAmplitude(level)
+                            }
                         }
                     }
                 },
@@ -457,6 +512,8 @@ class VoiceInputDelegate(override val di: DI) :
 
         if (startResult.isFailure) {
             session.cancel()
+            usingHoldOverlay = false
+            startedFromSpaceLongPress = false
             val err = startResult.exceptionOrNull()
             Timber.w(err, "Failed to start VoiceRecorder")
             if (err is SecurityException || !hasRecordAudioPermission()) {
@@ -482,7 +539,14 @@ class VoiceInputDelegate(override val di: DI) :
 
         sttSession = session
         recorder = newRecorder
-        enterVoiceBar(VoiceInlineState.CONNECTING)
+        if (usingHoldOverlay) {
+            uiState = VoiceInlineState.CONNECTING
+            inputBar.hideVoiceBar()
+            renderHoldOverlay()
+        } else {
+            holdOverlay.hide()
+            enterVoiceBar(VoiceInlineState.CONNECTING)
+        }
         startElapsedTimer(tokenId)
 
         // Flush any uncommitted Rime composition before voice composing writes to InputConnection,
@@ -508,6 +572,7 @@ class VoiceInputDelegate(override val di: DI) :
     }
 
     private fun handleFinalResult(finalText: String) {
+        cancelFinalizingBarDelay()
         val currentRecorder = recorder
         recorder = null
         releaseRecorderAsync(currentRecorder)
@@ -515,6 +580,9 @@ class VoiceInputDelegate(override val di: DI) :
         timerJob?.cancel()
         timerJob = null
         startedFromSpaceLongPress = false
+        usingHoldOverlay = false
+        holdDragCancelling = false
+        holdOverlay.hide()
 
         val trimmed = finalText.trim()
         if (trimmed.isNotEmpty()) {
@@ -536,6 +604,7 @@ class VoiceInputDelegate(override val di: DI) :
     }
 
     private fun handleSessionError(error: VoiceSttClient.VoiceError) {
+        cancelFinalizingBarDelay()
         val currentRecorder = recorder
         recorder = null
         releaseRecorderAsync(currentRecorder)
@@ -543,6 +612,9 @@ class VoiceInputDelegate(override val di: DI) :
         timerJob?.cancel()
         timerJob = null
         startedFromSpaceLongPress = false
+        usingHoldOverlay = false
+        holdDragCancelling = false
+        holdOverlay.hide()
         clearVoiceComposingIfActive()
         latestText = ""
         latestStableLen = 0
@@ -626,6 +698,9 @@ class VoiceInputDelegate(override val di: DI) :
         canUpdateEditorComposing = false
         fallbackBuffering = false
         startedFromSpaceLongPress = false
+        usingHoldOverlay = false
+        holdDragCancelling = false
+        holdOverlay.hide()
         latestText = ""
         latestStableLen = 0
         if (clearComposing) {
@@ -661,11 +736,27 @@ class VoiceInputDelegate(override val di: DI) :
                     if (destroyed || tokenId != activeSessionToken) break
                     if (uiState != VoiceInlineState.CONNECTING && uiState != VoiceInlineState.LISTENING) break
                     elapsedSeconds++
-                    if (uiState == VoiceInlineState.LISTENING) {
-                        renderBar()
+                    if (uiState == VoiceInlineState.LISTENING || usingHoldOverlay) {
+                        renderActiveUi()
                     }
                 }
             }
+    }
+
+    private fun scheduleDelayedFinalizingBar(tokenId: Int) {
+        cancelFinalizingBarDelay()
+        finalizingBarDelayJob =
+            voiceScope.launch {
+                delay(VoiceInlineDecision.HOLD_FINALIZING_BAR_DELAY_MS)
+                if (!destroyed && tokenId == activeSessionToken && uiState == VoiceInlineState.FINALIZING) {
+                    inputBar.showVoiceBar(currentRenderState())
+                }
+            }
+    }
+
+    private fun cancelFinalizingBarDelay() {
+        finalizingBarDelayJob?.cancel()
+        finalizingBarDelayJob = null
     }
 
     private fun showNotice(
@@ -674,6 +765,9 @@ class VoiceInputDelegate(override val di: DI) :
         autoDismissMs: Long,
     ) {
         startedFromSpaceLongPress = false
+        usingHoldOverlay = false
+        holdDragCancelling = false
+        holdOverlay.hide()
         noticeMessage = message
         noticeAction = action
         enterVoiceBar(VoiceInlineState.NOTICE)
@@ -703,20 +797,40 @@ class VoiceInputDelegate(override val di: DI) :
 
     private fun updateStateAndRender(newState: VoiceInlineState) {
         uiState = newState
-        renderBar()
+        renderActiveUi()
     }
 
-    private fun renderBar() {
-        inputBar.updateVoiceBar(currentRenderState())
+    private fun renderActiveUi() {
+        if (usingHoldOverlay) {
+            renderHoldOverlay()
+        } else {
+            inputBar.updateVoiceBar(currentRenderState())
+        }
+    }
+
+    private fun renderHoldOverlay() {
+        holdOverlay.render(
+            VoiceHoldOverlay.RenderState(
+                visible = usingHoldOverlay && uiState.isSessionInProgress,
+                mode = uiState,
+                elapsedSeconds = elapsedSeconds,
+                latestText = latestText,
+                cancelling = holdDragCancelling,
+            ),
+        )
     }
 
     private fun exitToIdle() {
+        cancelFinalizingBarDelay()
         uiState = VoiceInlineState.IDLE
         noticeMessage = ""
         noticeAction = VoiceNoticeAction.NONE
         startedFromSpaceLongPress = false
+        usingHoldOverlay = false
+        holdDragCancelling = false
         latestText = ""
         latestStableLen = 0
+        holdOverlay.hide()
         inputBar.hideVoiceBar()
     }
 

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2015 - 2025 Rime community
+ * SPDX-FileCopyrightText: 2015 - 2026 Rime community
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
@@ -7,7 +7,6 @@ package com.osfans.trime.ime.symbol
 
 import android.content.Context
 import android.view.ViewGroup
-import androidx.core.view.updateLayoutParams
 import androidx.recyclerview.widget.RecyclerView
 import com.chad.library.adapter4.BaseQuickAdapter
 import com.osfans.trime.data.theme.ThemeScope
@@ -24,18 +23,37 @@ class LiquidAdapter(
         val ui: LiquidItemUi,
     ) : RecyclerView.ViewHolder(ui.root)
 
+    private var viewportHeightPx: Int = 0
+
+    fun setViewportHeight(heightPx: Int) {
+        if (heightPx <= 0 || heightPx == viewportHeightPx) return
+        viewportHeightPx = heightPx
+        notifyDataSetChanged()
+    }
+
+    private fun computeRowHeight(
+        context: Context,
+        fallbackParentHeight: Int,
+    ): Int {
+        val h = if (viewportHeightPx > 0) viewportHeightPx else fallbackParentHeight
+        return if (h > 0) {
+            (h / VISIBLE_ROWS).coerceAtLeast(context.dp(44))
+        } else {
+            context.dp(50)
+        }
+    }
+
     override fun onCreateViewHolder(
         context: Context,
         parent: ViewGroup,
         viewType: Int,
     ): ViewHolder {
         val ui = LiquidItemUi(context, scope)
+        val rowHeight = computeRowHeight(context, parent.height)
+        ui.root.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowHeight)
         ui.mainText.apply {
-            scaleMode = AutoScaleTextView.Mode.Proportional
+            scaleMode = AutoScaleTextView.Mode.Horizontal
             gravity = gravityCenter
-            updateLayoutParams {
-                width = context.dp(scope.theme.liquidKeyboard.singleWidth)
-            }
         }
         return ViewHolder(ui)
     }
@@ -46,10 +64,22 @@ class LiquidAdapter(
         item: LiquidKeyboard.KeyItem?,
     ) {
         item ?: return
+        val parentHeight = (holder.ui.root.parent as? ViewGroup)?.height ?: 0
+        val targetHeight = computeRowHeight(holder.ui.ctx, parentHeight)
+        if (holder.ui.root.layoutParams.height != targetHeight) {
+            holder.ui.root.layoutParams =
+                holder.ui.root.layoutParams.apply {
+                    height = targetHeight
+                }
+        }
         holder.ui.refreshColors()
         holder.ui.mainText.text = item.text
         holder.ui.root.setOnClickListener {
             onItemClick.invoke(item, position)
         }
+    }
+
+    companion object {
+        private const val VISIBLE_ROWS = 4
     }
 }

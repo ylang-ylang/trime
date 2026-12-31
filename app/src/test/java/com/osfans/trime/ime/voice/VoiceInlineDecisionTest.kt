@@ -5,6 +5,7 @@
 
 package com.osfans.trime.ime.voice
 
+import com.osfans.trime.ime.voice.VoiceInlineDecision.HoldReleaseDecision
 import com.osfans.trime.ime.voice.VoiceInlineDecision.KeyInterceptDecision
 import com.osfans.trime.ime.voice.VoiceInlineDecision.TriggerDecision
 import io.kotest.core.spec.style.BehaviorSpec
@@ -12,6 +13,15 @@ import io.kotest.matchers.shouldBe
 
 class VoiceInlineDecisionTest :
     BehaviorSpec({
+        Given("wire mode resolution for Spacebar hold vs tap triggers") {
+            When("triggered from Spacebar long-press vs top-bar/toolbox tap") {
+                Then("Spacebar long-press always uses wire mode 'hold' and tap triggers use 'tap'") {
+                    VoiceInlineDecision.resolveSessionWireMode(fromSpaceLongPress = true) shouldBe "hold"
+                    VoiceInlineDecision.resolveSessionWireMode(fromSpaceLongPress = false) shouldBe "tap"
+                }
+            }
+        }
+
         Given("inline voice trigger toggle decisions") {
             When("evaluating repeated voice trigger across every state") {
                 Then("IDLE and NOTICE start, CONNECTING and LISTENING stop/finalize, FINALIZING ignores") {
@@ -24,44 +34,57 @@ class VoiceInlineDecisionTest :
             }
         }
 
-        Given("spacebar long-press release in HOLD vs TAP mode") {
-            When("started from spacebar long-press in HOLD mode") {
-                Then("releasing finger stops and finalizes while LISTENING or CONNECTING") {
+        Given("spacebar long-press release and upward drag-to-cancel rules") {
+            When("started from spacebar long-press") {
+                Then("releasing finger finalizes in LISTENING/CONNECTING, or cancels when dragged up") {
                     VoiceInlineDecision.decideSpaceLongPressRelease(
                         state = VoiceInlineState.LISTENING,
                         startedFromSpaceLongPress = true,
-                        isHoldMode = true,
-                    ) shouldBe true
+                        cancelled = false,
+                    ) shouldBe HoldReleaseDecision.FINALIZE
+
                     VoiceInlineDecision.decideSpaceLongPressRelease(
                         state = VoiceInlineState.CONNECTING,
                         startedFromSpaceLongPress = true,
-                        isHoldMode = true,
-                    ) shouldBe true
+                        cancelled = false,
+                    ) shouldBe HoldReleaseDecision.FINALIZE
+
+                    VoiceInlineDecision.decideSpaceLongPressRelease(
+                        state = VoiceInlineState.LISTENING,
+                        startedFromSpaceLongPress = true,
+                        cancelled = true,
+                    ) shouldBe HoldReleaseDecision.CANCEL
+
                     VoiceInlineDecision.decideSpaceLongPressRelease(
                         state = VoiceInlineState.FINALIZING,
                         startedFromSpaceLongPress = true,
-                        isHoldMode = true,
-                    ) shouldBe false
+                        cancelled = false,
+                    ) shouldBe HoldReleaseDecision.NONE
+
                     VoiceInlineDecision.decideSpaceLongPressRelease(
                         state = VoiceInlineState.NOTICE,
                         startedFromSpaceLongPress = true,
-                        isHoldMode = true,
-                    ) shouldBe false
+                        cancelled = false,
+                    ) shouldBe HoldReleaseDecision.NONE
                 }
             }
 
-            When("in TAP mode or not started from spacebar long-press") {
-                Then("releasing finger never stops the session") {
-                    VoiceInlineDecision.decideSpaceLongPressRelease(
-                        state = VoiceInlineState.LISTENING,
-                        startedFromSpaceLongPress = true,
-                        isHoldMode = false,
-                    ) shouldBe false
+            When("not started from spacebar long-press") {
+                Then("releasing finger never ends a tap-triggered session") {
                     VoiceInlineDecision.decideSpaceLongPressRelease(
                         state = VoiceInlineState.LISTENING,
                         startedFromSpaceLongPress = false,
-                        isHoldMode = true,
-                    ) shouldBe false
+                        cancelled = false,
+                    ) shouldBe HoldReleaseDecision.NONE
+                }
+            }
+
+            When("evaluating upward drag cancel threshold") {
+                Then("dragging upward past -thresholdPx activates cancel, while small/downward movement does not") {
+                    VoiceInlineDecision.isDragCancelActive(dyPx = -120f, cancelThresholdPx = 96f) shouldBe true
+                    VoiceInlineDecision.isDragCancelActive(dyPx = -96f, cancelThresholdPx = 96f) shouldBe true
+                    VoiceInlineDecision.isDragCancelActive(dyPx = -40f, cancelThresholdPx = 96f) shouldBe false
+                    VoiceInlineDecision.isDragCancelActive(dyPx = 30f, cancelThresholdPx = 96f) shouldBe false
                 }
             }
         }
@@ -153,6 +176,7 @@ class VoiceInlineDecisionTest :
                     VoiceInlineDecision.formatDuration(65) shouldBe "01:05"
                     VoiceInlineDecision.EMPTY_NOTICE_DISMISS_MS shouldBe 2_500L
                     VoiceInlineDecision.ERROR_NOTICE_DISMISS_MS shouldBe 4_500L
+                    VoiceInlineDecision.HOLD_FINALIZING_BAR_DELAY_MS shouldBe 150L
                 }
             }
         }

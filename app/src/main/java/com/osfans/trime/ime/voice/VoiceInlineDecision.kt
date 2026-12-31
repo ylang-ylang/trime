@@ -8,11 +8,12 @@ package com.osfans.trime.ime.voice
 import java.util.Locale
 
 /**
- * Pure Kotlin state and decision rules for the inline voice input bar.
+ * Pure Kotlin state and decision rules for voice input (both top-bar inline mode
+ * and Spacebar press-and-hold floating card mode).
  *
  * Intentionally free of Android framework dependencies so every transition,
- * key-interception rule, spacebar hold-release rule, and timer formatting
- * rule is covered by fast JVM unit tests.
+ * key-interception rule, spacebar hold-release/drag-cancel rule, and timer
+ * formatting rule is covered by fast JVM unit tests.
  */
 enum class VoiceInlineState {
     IDLE,
@@ -39,11 +40,19 @@ enum class VoiceNoticeAction {
 object VoiceInlineDecision {
     const val EMPTY_NOTICE_DISMISS_MS = 2_500L
     const val ERROR_NOTICE_DISMISS_MS = 4_500L
+    const val HOLD_FINALIZING_BAR_DELAY_MS = 150L
+    const val HOLD_CANCEL_DRAG_THRESHOLD_DP = 48
 
     enum class TriggerDecision {
         START_SESSION,
         STOP_AND_FINALIZE,
         IGNORE,
+    }
+
+    enum class HoldReleaseDecision {
+        NONE,
+        FINALIZE,
+        CANCEL,
     }
 
     enum class KeyInterceptDecision {
@@ -53,6 +62,12 @@ object VoiceInlineDecision {
         CANCEL_AND_PASSTHROUGH,
         COMMIT_AND_PASSTHROUGH,
     }
+
+    /**
+     * Spacebar long-press always uses wire mode `"hold"` so the server never auto-segments early
+     * while the user's thumb is down. Tapping the toolbar Mic or Toolbox entry uses `"tap"`.
+     */
+    fun resolveSessionWireMode(fromSpaceLongPress: Boolean): String = if (fromSpaceLongPress) "hold" else "tap"
 
     fun decideTrigger(state: VoiceInlineState): TriggerDecision = when (state) {
         VoiceInlineState.CONNECTING,
@@ -66,13 +81,27 @@ object VoiceInlineDecision {
         -> TriggerDecision.START_SESSION
     }
 
+    /**
+     * Spacebar long-press always ends on finger release (press-and-hold UX regardless of
+     * persisted voice mode preference): cancel if dragged into the upward cancel zone,
+     * otherwise finalize immediately.
+     */
     fun decideSpaceLongPressRelease(
         state: VoiceInlineState,
         startedFromSpaceLongPress: Boolean,
-        isHoldMode: Boolean,
-    ): Boolean = startedFromSpaceLongPress &&
-        isHoldMode &&
-        (state == VoiceInlineState.LISTENING || state == VoiceInlineState.CONNECTING)
+        cancelled: Boolean = false,
+    ): HoldReleaseDecision {
+        if (!startedFromSpaceLongPress) return HoldReleaseDecision.NONE
+        if (state != VoiceInlineState.LISTENING && state != VoiceInlineState.CONNECTING) {
+            return HoldReleaseDecision.NONE
+        }
+        return if (cancelled) HoldReleaseDecision.CANCEL else HoldReleaseDecision.FINALIZE
+    }
+
+    fun isDragCancelActive(
+        dyPx: Float,
+        cancelThresholdPx: Float,
+    ): Boolean = cancelThresholdPx > 0f && dyPx <= -cancelThresholdPx
 
     fun decideKeyInterception(
         state: VoiceInlineState,

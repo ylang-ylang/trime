@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2015 - 2024 Rime community
+// SPDX-FileCopyrightText: 2015 - 2026 Rime community
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -6,21 +6,22 @@ package com.osfans.trime.ime.symbol
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.view.View
 import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.constraintlayout.widget.ConstraintLayout
-import androidx.core.view.setPadding
-import com.osfans.trime.data.theme.Theme
+import androidx.core.graphics.ColorUtils
+import com.osfans.trime.R
 import com.osfans.trime.data.theme.ThemeScope
-import com.osfans.trime.data.theme.model.LiquidKeyboard
-import com.osfans.trime.ime.keyboard.CommonKeyboardActionListener
+import com.osfans.trime.ime.keyboard.GestureFrame
+import com.osfans.trime.util.rippleDrawable
 import splitties.dimensions.dp
-import splitties.views.dsl.constraintlayout.above
-import splitties.views.dsl.constraintlayout.after
-import splitties.views.dsl.constraintlayout.before
-import splitties.views.dsl.constraintlayout.below
-import splitties.views.dsl.constraintlayout.bottomOfParent
-import splitties.views.dsl.constraintlayout.bottomToTopOf
-import splitties.views.dsl.constraintlayout.centerHorizontally
 import splitties.views.dsl.constraintlayout.centerVertically
 import splitties.views.dsl.constraintlayout.constraintLayout
 import splitties.views.dsl.constraintlayout.endOfParent
@@ -29,198 +30,198 @@ import splitties.views.dsl.constraintlayout.lParams
 import splitties.views.dsl.constraintlayout.matchConstraints
 import splitties.views.dsl.constraintlayout.startOfParent
 import splitties.views.dsl.constraintlayout.startToEndOf
-import splitties.views.dsl.constraintlayout.topOfParent
-import splitties.views.dsl.constraintlayout.topToBottomOf
 import splitties.views.dsl.core.add
+import splitties.views.dsl.core.imageView
 import splitties.views.dsl.core.lParams
 import splitties.views.dsl.core.matchParent
+import splitties.views.dsl.core.textView
+import splitties.views.dsl.core.verticalLayout
 import splitties.views.dsl.core.view
-import splitties.views.dsl.core.wrapContent
 import splitties.views.dsl.recyclerview.recyclerView
+import splitties.views.gravityCenter
+import splitties.views.imageResource
 
+/**
+ * Xiaoyi-style L3 Symbol Matrix layout:
+ * - Left: 4-column flat hairline-bordered grid
+ * - Right: Vertical rail (`60dp`) with Lock/Unlock toggle, repeatable `⌫`, and `返回`
+ */
 @SuppressLint("ViewConstructor")
 class LiquidLayout(
     context: Context,
     private val scope: ThemeScope,
-    commonKeyboardActionListener: CommonKeyboardActionListener,
+    private val onToggleLock: () -> Boolean,
+    private val onBackspace: () -> Unit,
+    private val onBack: () -> Unit,
 ) : ConstraintLayout(context) {
-    private val theme: Theme get() = scope.theme
+    private var locked: Boolean = false
 
-    // TODO: 继承一个键盘视图嵌入到这里，而不是自定义一个视图
-    // The fixed-key items, kept so their colors can be refreshed on scheme switches.
-    private val fixedKeyItems = mutableListOf<LiquidItemUi>()
+    private val lockIcon: ImageView =
+        context.imageView {
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            imageResource = R.drawable.ic_baseline_lock_open_24
+            contentDescription = context.getString(R.string.symbol_lock_toggle)
+        }
 
-    private val fixedKeyBar =
-        constraintLayout {
-            val fixedKeys =
-                theme.liquidKeyboard.fixedKeyBar.keys
-            if (fixedKeys.isNotEmpty()) {
-                val btns =
-                    Array(fixedKeys.size) { index ->
-                        val presetKeyName = fixedKeys[index]
-                        val presetKey = theme.presetKeys[presetKeyName]
-                        val ui = LiquidItemUi(context, scope)
-                        fixedKeyItems += ui
-                        ui.mainText.text = presetKey?.label ?: ""
-                        ui.root.apply {
-                            isRepeatable = presetKey?.repeatable ?: false
-                            onClick = {
-                                commonKeyboardActionListener.listener.onAction(
-                                    theme.resolveAction(presetKeyName),
-                                )
-                            }
-                        }
-                        return@Array ui.root
-                    }
-                val marginX = theme.liquidKeyboard.marginX
-                when (theme.liquidKeyboard.fixedKeyBar.position) {
-                    LiquidKeyboard.KeyBar.Position.LEFT,
-                    LiquidKeyboard.KeyBar.Position.RIGHT,
-                    -> {
-                        btns.forEachIndexed { i, btn ->
-                            add(
-                                btn,
-                                lParams(wrapContent, matchConstraints) {
-                                    if (i == 0) {
-                                        topOfParent()
-                                    } else {
-                                        topMargin = dp(marginX).toInt()
-                                        below(btns[i - 1])
-                                    }
-                                    if (i == btns.size - 1) {
-                                        bottomOfParent()
-                                    } else {
-                                        bottomMargin = dp(marginX).toInt()
-                                        above(btns[i + 1])
-                                    }
-                                },
-                            )
-                        }
-                    }
-
-                    LiquidKeyboard.KeyBar.Position.TOP,
-                    LiquidKeyboard.KeyBar.Position.BOTTOM,
-                    -> {
-                        btns.forEachIndexed { i, btn ->
-                            add(
-                                btn,
-                                lParams(wrapContent, matchConstraints) {
-                                    if (i == 0) {
-                                        startOfParent()
-                                    } else {
-                                        leftMargin = dp(marginX).toInt()
-                                        after(btns[i - 1])
-                                    }
-                                    if (i == btns.size - 1) {
-                                        endOfParent()
-                                    } else {
-                                        rightMargin = dp(marginX).toInt()
-                                        before(btns[i + 1])
-                                    }
-                                },
-                            )
-                        }
-                    }
-                }
+    private val lockCell: GestureFrame =
+        GestureFrame(context).apply {
+            add(
+                lockIcon,
+                lParams(dp(22), dp(22)) {
+                    gravity = gravityCenter
+                },
+            )
+            onClick = {
+                locked = onToggleLock()
+                updateLockVisual()
             }
+        }
+
+    private val backspaceIcon: ImageView =
+        context.imageView {
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            imageResource = R.drawable.ic_baseline_backspace_24
+            contentDescription = context.getString(R.string.text_edit_backspace)
+        }
+
+    private val backspaceCell: GestureFrame =
+        GestureFrame(context).apply {
+            isRepeatable = true
+            add(
+                backspaceIcon,
+                lParams(dp(22), dp(22)) {
+                    gravity = gravityCenter
+                },
+            )
+            onClick = { onBackspace() }
+        }
+
+    private val backText: TextView =
+        context.textView {
+            text = context.getString(R.string.symbol_back)
+            textSize = 15f
+            gravity = gravityCenter
+            isSingleLine = true
+        }
+
+    private val backCell: GestureFrame =
+        GestureFrame(context).apply {
+            add(backText, lParams(matchParent, matchParent))
+            onClick = { onBack() }
+        }
+
+    private val rightRail: LinearLayout =
+        context.verticalLayout {
+            add(lockCell, lParams(matchParent, 0, weight = 1f))
+            add(backspaceCell, lParams(matchParent, 0, weight = 1f))
+            add(backCell, lParams(matchParent, 0, weight = 1f))
         }
 
     val recyclerView =
         recyclerView {
-            val space = dp(theme.liquidKeyboard.marginX.toInt())
-            addItemDecoration(SpacesItemDecoration(space))
-            setPadding(space)
+            clipToPadding = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+                val h = bottom - top
+                if (h > 0) {
+                    post { (adapter as? LiquidAdapter)?.setViewportHeight(h) }
+                }
+            }
         }
 
-    val root = view(::FrameLayout) {
-        add(recyclerView, lParams(matchParent, matchParent))
-    }
+    val root =
+        view(::FrameLayout) {
+            add(recyclerView, lParams(matchParent, matchParent))
+        }
 
     val tabsUi = LiquidTabsUi(context, scope)
 
     init {
-        when (theme.liquidKeyboard.fixedKeyBar.position) {
-            LiquidKeyboard.KeyBar.Position.TOP -> {
-                add(
-                    root,
-                    lParams {
-                        centerHorizontally()
-                        topToBottomOf(fixedKeyBar)
-                        bottomOfParent()
-                    },
-                )
-                add(
-                    fixedKeyBar,
-                    lParams(wrapContent, wrapContent) {
-                        centerHorizontally()
-                        topOfParent()
-                        bottomToTopOf(root)
-                    },
-                )
-            }
+        add(
+            root,
+            lParams(matchConstraints, matchConstraints) {
+                centerVertically()
+                startOfParent()
+                endToStartOf(rightRail)
+            },
+        )
+        add(
+            rightRail,
+            lParams(dp(60), matchConstraints) {
+                centerVertically()
+                startToEndOf(root)
+                endOfParent()
+            },
+        )
+        applyRailColors()
+    }
 
-            LiquidKeyboard.KeyBar.Position.BOTTOM -> {
-                add(
-                    root,
-                    lParams {
-                        centerHorizontally()
-                        topOfParent()
-                        bottomToTopOf(fixedKeyBar)
-                    },
-                )
-                add(
-                    fixedKeyBar,
-                    lParams(wrapContent, wrapContent) {
-                        centerHorizontally()
-                        topToBottomOf(root)
-                        bottomOfParent()
-                    },
-                )
-            }
-
-            LiquidKeyboard.KeyBar.Position.LEFT -> {
-                add(
-                    root,
-                    lParams {
-                        centerVertically()
-                        startToEndOf(fixedKeyBar)
-                        endOfParent()
-                    },
-                )
-                add(
-                    fixedKeyBar,
-                    lParams(wrapContent, matchConstraints) {
-                        centerVertically()
-                        startOfParent()
-                        endToStartOf(root)
-                    },
-                )
-            }
-
-            LiquidKeyboard.KeyBar.Position.RIGHT -> {
-                add(
-                    root,
-                    lParams {
-                        centerVertically()
-                        startOfParent()
-                        endToStartOf(fixedKeyBar)
-                    },
-                )
-                add(
-                    fixedKeyBar,
-                    lParams(wrapContent, matchConstraints) {
-                        centerVertically()
-                        startToEndOf(root)
-                        endOfParent()
-                    },
-                )
-            }
-        }
+    fun setLocked(isLocked: Boolean) {
+        locked = isLocked
+        updateLockVisual()
     }
 
     fun refreshColors() {
-        fixedKeyItems.forEach { it.refreshColors() }
+        applyRailColors()
         tabsUi.refreshColors()
         recyclerView.adapter?.notifyDataSetChanged()
+    }
+
+    private fun applyRailColors() {
+        val dark = isDarkTheme()
+        val railBg = if (dark) DARK_RAIL_BG else LIGHT_RAIL_BG
+        val hairline = if (dark) DARK_HAIRLINE else LIGHT_HAIRLINE
+        val textColor = if (dark) DARK_TEXT else LIGHT_TEXT
+
+        val cellBg = {
+            LayerDrawable(
+                arrayOf(
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        setColor(railBg)
+                        setStroke(1, hairline)
+                    },
+                    rippleDrawable(ColorUtils.setAlphaComponent(textColor, 32)),
+                ),
+            )
+        }
+        lockCell.background = cellBg()
+        backspaceCell.background = cellBg()
+        backCell.background = cellBg()
+
+        backspaceIcon.imageTintList = ColorStateList.valueOf(textColor)
+        backText.setTextColor(textColor)
+        updateLockVisual()
+    }
+
+    private fun updateLockVisual() {
+        val dark = isDarkTheme()
+        val accent = if (dark) DARK_ACCENT_BLUE else LIGHT_ACCENT_BLUE
+        val textColor = if (dark) DARK_TEXT else LIGHT_TEXT
+        lockIcon.imageResource = if (locked) R.drawable.ic_baseline_lock_24 else R.drawable.ic_baseline_lock_open_24
+        lockIcon.imageTintList = ColorStateList.valueOf(if (locked) accent else textColor)
+    }
+
+    private fun isDarkTheme(): Boolean {
+        val bg =
+            runCatching { scope.colors.keyboardBackground }
+                .getOrNull()
+                ?.takeIf { Color.alpha(it) > 32 }
+                ?: runCatching { scope.colors.backColor }
+                    .getOrNull()
+                    ?.takeIf { Color.alpha(it) > 32 }
+                ?: Color.WHITE
+        return ColorUtils.calculateLuminance(ColorUtils.setAlphaComponent(bg, 255)) < 0.35
+    }
+
+    companion object {
+        private const val LIGHT_RAIL_BG = 0xFFEBEDF0.toInt()
+        private const val DARK_RAIL_BG = 0xFF222428.toInt()
+        private const val LIGHT_HAIRLINE = 0xFFE4E6EB.toInt()
+        private const val DARK_HAIRLINE = 0xFF3A3D45.toInt()
+        private const val LIGHT_TEXT = 0xFF1C1E21.toInt()
+        private const val DARK_TEXT = 0xFFF2F3F5.toInt()
+        private const val LIGHT_ACCENT_BLUE = 0xFF0A59F7.toInt()
+        private const val DARK_ACCENT_BLUE = 0xFF4D96FF.toInt()
     }
 }

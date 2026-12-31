@@ -92,7 +92,10 @@ class InputTabLayout(context: Context) : LinearLayout(context) {
 
     /** Re-runs [setup] on the existing tabs, e.g. to re-apply scheme colors. */
     fun reconfigureTabs(setup: (TabUi, Int) -> Unit) {
-        tabs.forEach { tabUi -> setup(tabUi, tabUi.position) }
+        tabs.forEach { tabUi ->
+            setup(tabUi, tabUi.position)
+            tabUi.setActive(tabUi.position == selected)
+        }
     }
 
     private fun activateTab(index: Int) {

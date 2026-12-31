@@ -20,6 +20,8 @@ import com.osfans.trime.data.theme.Theme
 import com.osfans.trime.ime.core.TrimeInputMethodService
 import com.osfans.trime.ime.popup.PopupAction
 import com.osfans.trime.ime.popup.PopupDelegate
+import com.osfans.trime.ime.voice.VoiceInlineDecision
+import com.osfans.trime.ime.voice.VoiceInputDelegate
 import com.osfans.trime.util.sp
 import splitties.dimensions.dp
 import timber.log.Timber
@@ -43,6 +45,8 @@ class KeyView(
     private val deletedTextBuffer = ArrayDeque<String>()
 
     private var keyPressed = false
+    private var voiceLongPressActive = false
+    private var voiceDragCancelling = false
     override fun isPressed(): Boolean = keyPressed
 
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -107,8 +111,12 @@ class KeyView(
                 } else if (isRepeatable) {
                     key.getAction(KeyBehavior.CLICK)?.let { processKeyAction(it, KeyBehavior.CLICK) }
                 } else if (behavior == KeyBehavior.LONG_CLICK) {
+                    val wasCancelling = voiceDragCancelling
+                    voiceLongPressActive = false
+                    voiceDragCancelling = false
+                    setPressedState(false)
                     key.getAction(KeyBehavior.LONG_CLICK)?.let {
-                        keyboardActionListener.onLongPressReleased(it)
+                        keyboardActionListener.onLongPressReleased(it, wasCancelling)
                     }
                 }
             } else {
@@ -170,8 +178,13 @@ class KeyView(
                 showPopupKeyboard()
             } else if (hasLongPress) {
                 key.getAction(KeyBehavior.LONG_CLICK)?.let {
+                    val isVoiceTrigger = VoiceInputDelegate.isVoiceTriggerAction(it)
+                    voiceLongPressActive = isVoiceTrigger
+                    voiceDragCancelling = false
                     processKeyAction(it, KeyBehavior.LONG_CLICK)
-                    setPressedState(false)
+                    if (!isVoiceTrigger) {
+                        setPressedState(false)
+                    }
                     dismissPopupPreview()
                 }
             }
@@ -183,7 +196,26 @@ class KeyView(
             }
         }
 
+        onLongPressDrag = { _, dy ->
+            if (voiceLongPressActive) {
+                val thresholdPx = dp(VoiceInlineDecision.HOLD_CANCEL_DRAG_THRESHOLD_DP).toFloat()
+                val cancelling = VoiceInlineDecision.isDragCancelActive(dy, thresholdPx)
+                if (cancelling != voiceDragCancelling) {
+                    voiceDragCancelling = cancelling
+                    keyboardActionListener.onLongPressDragCancelChanged(cancelling)
+                }
+            }
+        }
+
         onCancel = {
+            if (voiceLongPressActive) {
+                val wasCancelling = voiceDragCancelling
+                voiceLongPressActive = false
+                voiceDragCancelling = false
+                key.getAction(KeyBehavior.LONG_CLICK)?.let {
+                    keyboardActionListener.onLongPressReleased(it, wasCancelling)
+                }
+            }
             deletedTextBuffer.clear()
             setPressedState(false)
             dismissPopupPreview()

@@ -136,7 +136,7 @@ class ThemeDiagnosticsTest :
             }
 
             Then("a newer minor version warns") {
-                lintCodes("config_version: \"3.3\"\n$base") shouldBe listOf(Code.CONFIG_VERSION_UNSUPPORTED)
+                lintCodes("config_version: \"3.4\"\n$base") shouldBe listOf(Code.CONFIG_VERSION_UNSUPPORTED)
             }
 
             Then("a value that is not a version warns") {
