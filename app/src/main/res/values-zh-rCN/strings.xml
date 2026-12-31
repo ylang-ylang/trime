@@ -328,6 +328,9 @@
     <string name="voice_test_auth_ok">鉴权检查：通过（已签发可复用凭证）</string>
     <string name="voice_test_auth_invalid_token">鉴权失败：Token 无效（HTTP %1$d）</string>
     <string name="voice_test_auth_failed">鉴权检查失败：%1$s</string>
+    <string name="voice_test_bridge_identity">已连接 · 用户 %1$s · 声纹 %2$s</string>
+    <string name="voice_test_bridge_capabilities">Voice Bridge v%1$s（协议 v%2$s）</string>
+    <string name="voice_test_bridge_version">Voice Bridge v%1$s</string>
     <string name="voice_go_to_settings">去设置</string>
     <string name="voice_grant_permission_action">授权</string>
     <string name="voice_retry_action">重试</string>

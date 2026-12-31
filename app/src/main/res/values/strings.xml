@@ -329,6 +329,9 @@
     <string name="voice_test_auth_ok">Auth check: OK (reusable permit issued)</string>
     <string name="voice_test_auth_invalid_token">Auth check failed: Invalid API token (HTTP %1$d)</string>
     <string name="voice_test_auth_failed">Auth check failed: %1$s</string>
+    <string name="voice_test_bridge_identity">Connected · User %1$s · Voiceprint %2$s</string>
+    <string name="voice_test_bridge_capabilities">Voice Bridge v%1$s (protocol v%2$s)</string>
+    <string name="voice_test_bridge_version">Voice Bridge v%1$s</string>
     <string name="voice_go_to_settings">Settings</string>
     <string name="voice_grant_permission_action">Grant</string>
     <string name="voice_retry_action">Retry</string>

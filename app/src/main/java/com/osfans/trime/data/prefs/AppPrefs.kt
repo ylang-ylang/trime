@@ -19,7 +19,6 @@ import com.osfans.trime.ime.candidates.popup.PopupCandidatesLayout
 import com.osfans.trime.ime.candidates.popup.PopupCandidatesMode
 import com.osfans.trime.ime.composition.PopupPosition
 import com.osfans.trime.ime.core.InlinePreeditMode
-import com.osfans.trime.ime.voice.VoiceProtocol
 import com.osfans.trime.util.InputMethodUtils
 import com.osfans.trime.util.appContext
 import java.lang.ref.WeakReference
@@ -67,7 +66,7 @@ class AppPrefs(
 
         fun migrateLegacyVoiceServerUrl(sp: SharedPreferences): Boolean {
             val saved = runCatching { sp.getString(Voice.SERVER_URL, null) }.getOrNull()
-            if (!VoiceProtocol.isLegacyServerUrl(saved)) return false
+            if (!Voice.isLegacyServerUrl(saved)) return false
             sp.edit { remove(Voice.SERVER_URL) }
             return true
         }
@@ -453,6 +452,19 @@ class AppPrefs(
             const val ENABLE_REFINE = "voice_enable_refine"
             const val HOTWORDS = "voice_hotwords"
             const val USE_BUILTIN_VOICE_INPUT = "voice_use_builtin"
+            const val DEFAULT_SERVER_URL = "https://magi.cn.csylang.cn"
+
+            private val LEGACY_SERVER_URLS =
+                setOf(
+                    "https://stt.cn.csylang.cn",
+                    "http://stt.cn.csylang.cn",
+                    "stt.cn.csylang.cn",
+                )
+
+            fun isLegacyServerUrl(rawUrl: String?): Boolean {
+                val normalized = rawUrl?.trim()?.trimEnd('/')?.lowercase() ?: return false
+                return normalized in LEGACY_SERVER_URLS
+            }
         }
 
         enum class Mode(
@@ -466,7 +478,7 @@ class AppPrefs(
         val serverUrl = editText(
             R.string.voice_server_url,
             SERVER_URL,
-            VoiceProtocol.DEFAULT_SERVER_URL,
+            DEFAULT_SERVER_URL,
             R.string.voice_server_url_hint,
         )
 

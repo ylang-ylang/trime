@@ -15,11 +15,12 @@ import com.hjq.permissions.XXPermissions
 import com.osfans.trime.R
 import com.osfans.trime.data.prefs.AppPrefs
 import com.osfans.trime.data.prefs.PreferenceDelegateFragment
-import com.osfans.trime.ime.voice.VoiceSttClient
+import com.osfans.trime.ime.voice.TrimeVoiceBridge
 import com.osfans.trime.ui.common.withLoadingDialog
 import com.osfans.trime.util.addCategory
 import com.osfans.trime.util.addPreference
 import com.osfans.trime.util.toast
+import io.voicebridge.core.BridgeHealthSummary
 import kotlinx.coroutines.launch
 
 class VoiceSettingsFragment : PreferenceDelegateFragment(AppPrefs.defaultInstance().voice) {
@@ -115,30 +116,33 @@ class VoiceSettingsFragment : PreferenceDelegateFragment(AppPrefs.defaultInstanc
 
     private fun runConnectionTest() {
         val ctx = requireContext()
-        val serverUrl = voicePrefs.serverUrl.getValue()
-        val apiToken = voicePrefs.apiToken.getValue()
         val enableRefine = voicePrefs.enableRefine.getValue()
 
         viewLifecycleOwner.lifecycleScope.launch {
-            var result: VoiceSttClient.ConnectionTestResult? = null
+            var result: BridgeHealthSummary? = null
+            var failureMessage: String? = null
             withLoadingDialog(ctx, R.string.voice_test_connection_testing) {
-                result =
-                    VoiceSttClient.shared.testConnection(
-                        serverUrl = serverUrl,
-                        apiToken = apiToken,
-                        enableRefine = enableRefine,
-                    )
+                TrimeVoiceBridge.client.testConnection(enableRefine = enableRefine).fold(
+                    onSuccess = { result = it },
+                    onFailure = { failureMessage = it.message ?: it.javaClass.simpleName },
+                )
             }
             if (!isAdded) return@launch
-            result?.let { showConnectionTestDialog(it) }
+            val summary =
+                result
+                    ?: BridgeHealthSummary(
+                        healthy = false,
+                        healthError = failureMessage ?: getString(R.string.voice_error_network_generic),
+                    )
+            showConnectionTestDialog(summary)
         }
     }
 
-    private fun showConnectionTestDialog(result: VoiceSttClient.ConnectionTestResult) {
+    private fun showConnectionTestDialog(result: BridgeHealthSummary) {
         val ctx = requireContext()
         val message =
             buildString {
-                if (result.healthOk) {
+                if (result.healthy) {
                     val codecs = result.codecs.filter { it.isNotBlank() }
                     if (codecs.isNotEmpty()) {
                         appendLine(getString(R.string.voice_test_health_ok_codecs, codecs.joinToString(", ")))
@@ -155,24 +159,48 @@ class VoiceSettingsFragment : PreferenceDelegateFragment(AppPrefs.defaultInstanc
                 }
 
                 when {
-                    !result.healthOk -> Unit
+                    !result.healthy -> Unit
 
                     !result.tokenChecked ->
-                        append(getString(R.string.voice_test_auth_skipped))
+                        appendLine(getString(R.string.voice_test_auth_skipped))
 
                     result.authOk ->
-                        append(getString(R.string.voice_test_auth_ok))
+                        appendLine(getString(R.string.voice_test_auth_ok))
 
                     result.authHttpCode == 401 || result.authHttpCode == 403 ->
-                        append(getString(R.string.voice_test_auth_invalid_token, result.authHttpCode))
+                        appendLine(getString(R.string.voice_test_auth_invalid_token, result.authHttpCode))
 
                     else ->
-                        append(
+                        appendLine(
                             getString(
                                 R.string.voice_test_auth_failed,
                                 result.authError ?: getString(R.string.voice_error_network_generic),
                             ),
                         )
+                }
+
+                val identity = result.policy?.identity
+                if (result.healthy && result.authOk && identity != null) {
+                    val userLabel =
+                        identity.displayName?.takeIf { it.isNotBlank() }
+                            ?: identity.resolvedUserId?.takeIf { it.isNotBlank() }
+                            ?: result.client?.takeIf { it.isNotBlank() }
+                    val vpMode = identity.voiceprintMode.takeIf { it.isNotBlank() } ?: "off"
+                    if (userLabel != null) {
+                        appendLine(getString(R.string.voice_test_bridge_identity, userLabel, vpMode))
+                    }
+                }
+
+                val version = result.version?.takeIf { it.isNotBlank() }
+                if (result.healthy && version != null) {
+                    val protos = result.protocolVersions.joinToString("/")
+                    append(
+                        if (protos.isNotEmpty()) {
+                            getString(R.string.voice_test_bridge_capabilities, version, protos)
+                        } else {
+                            getString(R.string.voice_test_bridge_version, version)
+                        },
+                    )
                 }
             }.trimEnd()
 

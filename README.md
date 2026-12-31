@@ -85,6 +85,13 @@ git submodule update --init --recursive
 git submodule update --init --recursive --filter=blob:none
 ```
 
+#### 1b. Voice Bridge Android SDK (`io.voicebridge:voice-bridge-android`)
+
+Built-in voice input consumes the standalone `voice-bridge` Android SDK (`io.voicebridge:voice-bridge-android:0.2.0`):
+
+- **Side-by-side composite build (default)**: if `../voice-bridge/clients/android` exists (or `-PvoiceBridgeAndroidDir=<path>` / `VOICE_BRIDGE_ANDROID_DIR=<path>` is set), `settings.gradle.kts` automatically includes it via Gradle `includeBuild(...)`.
+- **Standalone / MavenLocal fallback**: otherwise, run `./gradlew publishToMavenLocal` once inside `voice-bridge/clients/android` so Gradle resolves `io.voicebridge:voice-bridge-android:0.2.0` from `mavenLocal()`.
+
 #### 2. Debug version without signature:
 
 ```sh

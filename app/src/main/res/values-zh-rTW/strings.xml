@@ -329,6 +329,9 @@
     <string name="voice_test_auth_ok">驗證檢查：通過（已簽發可重複使用憑證）</string>
     <string name="voice_test_auth_invalid_token">驗證失敗：Token 無效（HTTP %1$d）</string>
     <string name="voice_test_auth_failed">驗證檢查失敗：%1$s</string>
+    <string name="voice_test_bridge_identity">已連線 · 使用者 %1$s · 聲紋 %2$s</string>
+    <string name="voice_test_bridge_capabilities">Voice Bridge v%1$s（協定 v%2$s）</string>
+    <string name="voice_test_bridge_version">Voice Bridge v%1$s</string>
     <string name="voice_go_to_settings">去設定</string>
     <string name="voice_grant_permission_action">授權</string>
     <string name="voice_retry_action">重試</string>

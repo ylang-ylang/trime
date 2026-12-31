@@ -10,14 +10,15 @@ import com.osfans.trime.ime.voice.VoiceInlineDecision.KeyInterceptDecision
 import com.osfans.trime.ime.voice.VoiceInlineDecision.TriggerDecision
 import io.kotest.core.spec.style.BehaviorSpec
 import io.kotest.matchers.shouldBe
+import io.voicebridge.core.VoiceTriggerMode
 
 class VoiceInlineDecisionTest :
     BehaviorSpec({
-        Given("wire mode resolution for Spacebar hold vs tap triggers") {
+        Given("trigger mode resolution for Spacebar hold vs tap triggers") {
             When("triggered from Spacebar long-press vs top-bar/toolbox tap") {
-                Then("Spacebar long-press always uses wire mode 'hold' and tap triggers use 'tap'") {
-                    VoiceInlineDecision.resolveSessionWireMode(fromSpaceLongPress = true) shouldBe "hold"
-                    VoiceInlineDecision.resolveSessionWireMode(fromSpaceLongPress = false) shouldBe "tap"
+                Then("Spacebar long-press always resolves to HOLD and tap triggers resolve to TAP") {
+                    VoiceInlineDecision.resolveTriggerMode(fromSpaceLongPress = true) shouldBe VoiceTriggerMode.HOLD
+                    VoiceInlineDecision.resolveTriggerMode(fromSpaceLongPress = false) shouldBe VoiceTriggerMode.TAP
                 }
             }
         }

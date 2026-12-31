@@ -16,8 +16,17 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        mavenLocal()
         maven("https://jitpack.io")
     }
+}
+
+val voiceBridgeAndroidDir =
+    (providers.gradleProperty("voiceBridgeAndroidDir").orNull ?: System.getenv("VOICE_BRIDGE_ANDROID_DIR"))
+        ?.let(::file)
+        ?: file("../voice-bridge/clients/android")
+if (voiceBridgeAndroidDir.isDirectory) {
+    includeBuild(voiceBridgeAndroidDir)
 }
 
 rootProject.name = "trime"

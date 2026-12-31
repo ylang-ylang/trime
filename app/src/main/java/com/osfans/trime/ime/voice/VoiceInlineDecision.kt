@@ -5,6 +5,7 @@
 
 package com.osfans.trime.ime.voice
 
+import io.voicebridge.core.VoiceTriggerMode
 import java.util.Locale
 
 /**
@@ -64,10 +65,10 @@ object VoiceInlineDecision {
     }
 
     /**
-     * Spacebar long-press always uses wire mode `"hold"` so the server never auto-segments early
-     * while the user's thumb is down. Tapping the toolbar Mic or Toolbox entry uses `"tap"`.
+     * Spacebar long-press always uses [VoiceTriggerMode.HOLD] so the server never auto-segments
+     * early while the user's thumb is down. Tapping the toolbar Mic or Toolbox entry uses [VoiceTriggerMode.TAP].
      */
-    fun resolveSessionWireMode(fromSpaceLongPress: Boolean): String = if (fromSpaceLongPress) "hold" else "tap"
+    fun resolveTriggerMode(fromSpaceLongPress: Boolean): VoiceTriggerMode = if (fromSpaceLongPress) VoiceTriggerMode.HOLD else VoiceTriggerMode.TAP
 
     fun decideTrigger(state: VoiceInlineState): TriggerDecision = when (state) {
         VoiceInlineState.CONNECTING,

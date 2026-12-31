@@ -12,9 +12,9 @@ import androidx.preference.ListPreference
 import androidx.preference.Preference
 import androidx.preference.SwitchPreference
 import com.osfans.trime.R
-import com.osfans.trime.ime.voice.VoiceProtocol
 import com.osfans.trime.ui.main.settings.DialogSeekBarPreference
 import com.osfans.trime.ui.main.settings.EditTextIntPreference
+import io.voicebridge.core.VoiceBridgeTextUtils
 
 abstract class PreferenceDelegateUi<T : Preference>(
     val key: String,
@@ -128,7 +128,7 @@ abstract class PreferenceDelegateUi<T : Preference>(
             isSingleLineTitle = false
             if (this@EditText.isSecret) {
                 summaryProvider = Preference.SummaryProvider<EditTextPreference> { pref ->
-                    val masked = VoiceProtocol.maskSecretToken(pref.text.orEmpty())
+                    val masked = VoiceBridgeTextUtils.maskSecretToken(pref.text.orEmpty())
                     if (masked == null) {
                         context.getString(R.string.voice_token_not_configured)
                     } else {

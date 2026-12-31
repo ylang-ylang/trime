@@ -11,7 +11,6 @@ import android.view.ContextThemeWrapper
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.lifecycleScope
 import com.osfans.trime.R
 import com.osfans.trime.TrimeApplication
 import com.osfans.trime.daemon.RimeSession
@@ -24,6 +23,11 @@ import com.osfans.trime.ime.keyboard.KeyboardWindow
 import com.osfans.trime.ime.window.BoardWindow
 import com.osfans.trime.ime.window.BoardWindowManager
 import com.osfans.trime.util.AppUtils
+import io.voicebridge.android.VoiceBridgeClient
+import io.voicebridge.core.SpeakerInfo
+import io.voicebridge.core.VoiceBridgeError
+import io.voicebridge.core.VoiceBridgeTextUtils
+import io.voicebridge.core.VoiceSessionOptions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,15 +43,20 @@ import org.kodein.di.instance
 import timber.log.Timber
 
 /**
- * Singleton coordinator for voice input supporting two complementary UX modes:
+ * Pure thin IME UI coordinator for voice input backed by [VoiceBridgeClient]:
  * 1. **Spacebar press-and-hold (`fromSpaceLongPress = true`)**: displays the Xiaoyi-style
  *    floating [VoiceHoldOverlay] over rows 1–3 while keeping the held Spacebar + top bar visible;
  *    releasing immediately finalizes & commits (or cancels if dragged upward).
  * 2. **Top-bar Mic / Toolbox tap (`fromSpaceLongPress = false`)**: displays the compact 40dp
- *    inline [VoiceBarUi] inside [InputBarDelegate] with hands-free `"tap"` auto-segmentation.
+ *    inline [VoiceBarUi] inside [InputBarDelegate] with hands-free tap mode.
+ *
+ * All audio capture, capability negotiation, permit caching, transport, and speaker-ID logic
+ * live inside the standalone `voice-bridge-android` SDK.
  */
-class VoiceInputDelegate(override val di: DI) :
-    DIAware,
+class VoiceInputDelegate(
+    override val di: DI,
+    private val bridgeClient: VoiceBridgeClient = TrimeVoiceBridge.client,
+) : DIAware,
     InputBroadcastReceiver {
     private val context: ContextThemeWrapper by instance()
     private val service: TrimeInputMethodService by instance()
@@ -82,8 +91,7 @@ class VoiceInputDelegate(override val di: DI) :
     private var timerJob: Job? = null
     private var noticeDismissJob: Job? = null
     private var finalizingBarDelayJob: Job? = null
-    private var recorder: VoiceRecorder? = null
-    private var sttSession: VoiceSttClient.StreamSession? = null
+    private var activeHandle: VoiceBridgeClient.VoiceSessionHandle? = null
 
     val isActive: Boolean
         get() = uiState.isActive
@@ -162,8 +170,6 @@ class VoiceInputDelegate(override val di: DI) :
         holdDragCancelling = false
         holdOverlay.hide()
 
-        val currentRecorder = recorder
-        recorder = null
         timerJob?.cancel()
         timerJob = null
         uiState = VoiceInlineState.FINALIZING
@@ -175,19 +181,12 @@ class VoiceInputDelegate(override val di: DI) :
             inputBar.showVoiceBar(currentRenderState())
         }
 
-        val session = sttSession
-        if (session == null) {
+        val handle = activeHandle
+        if (handle == null) {
             exitToIdle()
             return
         }
-
-        val tokenId = activeSessionToken
-        service.lifecycleScope.launch(Dispatchers.IO) {
-            currentRecorder?.stopAndRelease()
-            if (!destroyed && tokenId == activeSessionToken) {
-                session.finishAudio()
-            }
-        }
+        handle.finishAudio()
     }
 
     fun cancelAndDismiss(clearComposing: Boolean = true) {
@@ -370,8 +369,8 @@ class VoiceInputDelegate(override val di: DI) :
             return
         }
 
-        val serverUrl = voicePrefs.serverUrl.getValue()
-        val urlValidation = runCatching { VoiceProtocol.normalizeBaseUrl(serverUrl) }
+        val rawUrl = voicePrefs.serverUrl.getValue().trim().ifEmpty { AppPrefs.Voice.DEFAULT_SERVER_URL }
+        val urlValidation = runCatching { VoiceBridgeTextUtils.normalizeBaseUrl(rawUrl) }
         if (urlValidation.isFailure) {
             stopAndResetSession(clearComposing = true)
             val detail =
@@ -397,23 +396,21 @@ class VoiceInputDelegate(override val di: DI) :
         fallbackBuffering = false
         canUpdateEditorComposing = false
 
-        val apiToken = voicePrefs.apiToken.getValue()
-        val mode = VoiceInlineDecision.resolveSessionWireMode(fromSpaceLongPress)
-        val enableRefine = voicePrefs.enableRefine.getValue()
-        val hotwords = VoiceProtocol.parseHotwords(voicePrefs.hotwords.getValue())
+        if (usingHoldOverlay) {
+            uiState = VoiceInlineState.CONNECTING
+            inputBar.hideVoiceBar()
+            renderHoldOverlay()
+        } else {
+            holdOverlay.hide()
+            enterVoiceBar(VoiceInlineState.CONNECTING)
+        }
 
-        val config =
-            VoiceSttClient.SessionConfig(
-                serverUrl = serverUrl,
-                apiToken = apiToken,
-                mode = mode,
-                enableRefine = enableRefine,
-                hotwords = hotwords,
-            )
+        val triggerMode = VoiceInlineDecision.resolveTriggerMode(fromSpaceLongPress)
+        val options = VoiceSessionOptions(enableRefine = voicePrefs.enableRefine.getValue())
 
-        val sessionListener =
-            object : VoiceSttClient.SessionListener {
-                override fun onReady() {
+        val listener =
+            object : VoiceBridgeClient.VoiceSessionListener {
+                override fun onListening() {
                     postMain(tokenId) {
                         if (uiState == VoiceInlineState.CONNECTING) {
                             updateStateAndRender(VoiceInlineState.LISTENING)
@@ -421,10 +418,22 @@ class VoiceInputDelegate(override val di: DI) :
                     }
                 }
 
+                override fun onAmplitude(level: Float) {
+                    postMain(tokenId) {
+                        if (uiState == VoiceInlineState.LISTENING || (usingHoldOverlay && uiState == VoiceInlineState.CONNECTING)) {
+                            if (usingHoldOverlay) {
+                                holdOverlay.updateAmplitude(level)
+                            } else if (uiState == VoiceInlineState.LISTENING) {
+                                inputBar.updateVoiceAmplitude(level)
+                            }
+                        }
+                    }
+                }
+
                 override fun onPartialText(
                     text: String,
                     stableLen: Int,
-                    refined: Boolean,
+                    speaker: SpeakerInfo?,
                 ) {
                     postMain(tokenId) {
                         latestText = text
@@ -435,11 +444,24 @@ class VoiceInputDelegate(override val di: DI) :
                         if (uiState == VoiceInlineState.LISTENING) {
                             renderActiveUi()
                         }
-                        if (canUpdateEditorComposing && text.isNotEmpty()) {
-                            voiceComposingActive = true
-                            service.updateComposingText(text)
+                        if (canUpdateEditorComposing) {
+                            if (text.isNotEmpty()) {
+                                voiceComposingActive = true
+                                service.updateComposingText(text)
+                            } else {
+                                clearVoiceComposingIfActive()
+                            }
                         }
                     }
+                }
+
+                override fun onSpeakerIdentified(speaker: SpeakerInfo) {
+                    Timber.d(
+                        "Voice speaker event: band=%s isOwner=%s channel=%s",
+                        speaker.band,
+                        speaker.isOwner,
+                        speaker.channel,
+                    )
                 }
 
                 override fun onFallbackBuffering() {
@@ -465,89 +487,26 @@ class VoiceInputDelegate(override val di: DI) :
                     }
                 }
 
-                override fun onFinalText(text: String) {
+                override fun onFinalText(
+                    text: String,
+                    speaker: SpeakerInfo?,
+                ) {
                     postMain(tokenId) {
                         handleFinalResult(text)
                     }
                 }
 
-                override fun onError(error: VoiceSttClient.VoiceError) {
+                override fun onError(error: VoiceBridgeError) {
                     postMain(tokenId) {
                         handleSessionError(error)
                     }
                 }
             }
 
-        // Start STT session + AudioRecord in parallel so opening syllables are never clipped.
-        val session = VoiceSttClient.shared.startSession(config, sessionListener)
-        val newRecorder = VoiceRecorder()
-        val startResult =
-            newRecorder.start(
-                onChunk = { chunk ->
-                    session.sendAudioChunk(chunk)
-                },
-                onAmplitude = { level ->
-                    postMain(tokenId) {
-                        if (uiState == VoiceInlineState.LISTENING || (usingHoldOverlay && uiState == VoiceInlineState.CONNECTING)) {
-                            if (usingHoldOverlay) {
-                                holdOverlay.updateAmplitude(level)
-                            } else if (uiState == VoiceInlineState.LISTENING) {
-                                inputBar.updateVoiceAmplitude(level)
-                            }
-                        }
-                    }
-                },
-                onError = { err ->
-                    Timber.w(err, "VoiceRecorder reported error")
-                    postMain(tokenId) {
-                        stopAndResetSession(clearComposing = true)
-                        showNotice(
-                            message = context.getString(R.string.voice_error_recorder, err.message ?: ""),
-                            action = VoiceNoticeAction.RETRY,
-                            autoDismissMs = VoiceInlineDecision.ERROR_NOTICE_DISMISS_MS,
-                        )
-                    }
-                },
-            )
-
-        if (startResult.isFailure) {
-            session.cancel()
-            usingHoldOverlay = false
-            startedFromSpaceLongPress = false
-            val err = startResult.exceptionOrNull()
-            Timber.w(err, "Failed to start VoiceRecorder")
-            if (err is SecurityException || !hasRecordAudioPermission()) {
-                showNotice(
-                    message = context.getString(R.string.voice_permission_required_status),
-                    action = VoiceNoticeAction.GRANT_PERMISSION,
-                    autoDismissMs = VoiceInlineDecision.ERROR_NOTICE_DISMISS_MS,
-                )
-                AppUtils.launchVoicePermission(context)
-            } else {
-                showNotice(
-                    message =
-                    context.getString(
-                        R.string.voice_error_recorder,
-                        err?.message ?: context.getString(R.string.voice_error_unknown),
-                    ),
-                    action = VoiceNoticeAction.RETRY,
-                    autoDismissMs = VoiceInlineDecision.ERROR_NOTICE_DISMISS_MS,
-                )
-            }
-            return
+        activeHandle = bridgeClient.startSession(triggerMode, options, listener)
+        if (uiState.isSessionInProgress) {
+            startElapsedTimer(tokenId)
         }
-
-        sttSession = session
-        recorder = newRecorder
-        if (usingHoldOverlay) {
-            uiState = VoiceInlineState.CONNECTING
-            inputBar.hideVoiceBar()
-            renderHoldOverlay()
-        } else {
-            holdOverlay.hide()
-            enterVoiceBar(VoiceInlineState.CONNECTING)
-        }
-        startElapsedTimer(tokenId)
 
         // Flush any uncommitted Rime composition before voice composing writes to InputConnection,
         // preventing async InlinePreeditMessage("") from wiping live voice preview.
@@ -573,10 +532,7 @@ class VoiceInputDelegate(override val di: DI) :
 
     private fun handleFinalResult(finalText: String) {
         cancelFinalizingBarDelay()
-        val currentRecorder = recorder
-        recorder = null
-        releaseRecorderAsync(currentRecorder)
-        sttSession = null
+        activeHandle = null
         timerJob?.cancel()
         timerJob = null
         startedFromSpaceLongPress = false
@@ -603,12 +559,9 @@ class VoiceInputDelegate(override val di: DI) :
         }
     }
 
-    private fun handleSessionError(error: VoiceSttClient.VoiceError) {
+    private fun handleSessionError(error: VoiceBridgeError) {
         cancelFinalizingBarDelay()
-        val currentRecorder = recorder
-        recorder = null
-        releaseRecorderAsync(currentRecorder)
-        sttSession = null
+        activeHandle = null
         timerJob?.cancel()
         timerJob = null
         startedFromSpaceLongPress = false
@@ -620,7 +573,29 @@ class VoiceInputDelegate(override val di: DI) :
         latestStableLen = 0
 
         when (error) {
-            is VoiceSttClient.VoiceError.InvalidConfig -> {
+            is VoiceBridgeError.AudioCaptureFailed -> {
+                if (error.isPermissionDenied || !hasRecordAudioPermission()) {
+                    showNotice(
+                        message = context.getString(R.string.voice_permission_required_status),
+                        action = VoiceNoticeAction.GRANT_PERMISSION,
+                        autoDismissMs = VoiceInlineDecision.ERROR_NOTICE_DISMISS_MS,
+                    )
+                    AppUtils.launchVoicePermission(context)
+                } else {
+                    showNotice(
+                        message =
+                        context.getString(
+                            R.string.voice_error_recorder,
+                            error.detail?.takeIf { it.isNotBlank() }
+                                ?: context.getString(R.string.voice_error_unknown),
+                        ),
+                        action = VoiceNoticeAction.RETRY,
+                        autoDismissMs = VoiceInlineDecision.ERROR_NOTICE_DISMISS_MS,
+                    )
+                }
+            }
+
+            is VoiceBridgeError.InvalidConfig -> {
                 if (voicePrefs.apiToken.getValue().isBlank()) {
                     showNotice(
                         message = context.getString(R.string.voice_token_missing_status),
@@ -639,7 +614,7 @@ class VoiceInputDelegate(override val di: DI) :
                 }
             }
 
-            is VoiceSttClient.VoiceError.AuthFailed -> {
+            is VoiceBridgeError.AuthFailed -> {
                 showNotice(
                     message = context.getString(R.string.voice_error_auth_failed, error.httpCode),
                     action = VoiceNoticeAction.OPEN_SETTINGS,
@@ -647,7 +622,7 @@ class VoiceInputDelegate(override val di: DI) :
                 )
             }
 
-            is VoiceSttClient.VoiceError.Timeout -> {
+            is VoiceBridgeError.Timeout -> {
                 showNotice(
                     message = context.getString(R.string.voice_error_timeout),
                     action = VoiceNoticeAction.RETRY,
@@ -655,7 +630,7 @@ class VoiceInputDelegate(override val di: DI) :
                 )
             }
 
-            is VoiceSttClient.VoiceError.AudioTooLarge -> {
+            is VoiceBridgeError.AudioTooLarge -> {
                 showNotice(
                     message = context.getString(R.string.voice_error_audio_too_large),
                     action = VoiceNoticeAction.RETRY,
@@ -663,7 +638,7 @@ class VoiceInputDelegate(override val di: DI) :
                 )
             }
 
-            is VoiceSttClient.VoiceError.ServerError -> {
+            is VoiceBridgeError.ServerError -> {
                 val detail = error.detail?.takeIf { it.isNotBlank() } ?: error.code
                 showNotice(
                     message = context.getString(R.string.voice_error_server, detail),
@@ -672,7 +647,7 @@ class VoiceInputDelegate(override val di: DI) :
                 )
             }
 
-            is VoiceSttClient.VoiceError.NetworkError -> {
+            is VoiceBridgeError.NetworkError -> {
                 val detail =
                     error.detail?.takeIf { it.isNotBlank() }
                         ?: context.getString(R.string.voice_error_network_generic)
@@ -689,12 +664,9 @@ class VoiceInputDelegate(override val di: DI) :
         activeSessionToken++
         timerJob?.cancel()
         timerJob = null
-        val currentRecorder = recorder
-        recorder = null
-        val currentSession = sttSession
-        sttSession = null
-        currentSession?.cancel()
-        releaseRecorderAsync(currentRecorder)
+        val currentHandle = activeHandle
+        activeHandle = null
+        currentHandle?.cancel()
         canUpdateEditorComposing = false
         fallbackBuffering = false
         startedFromSpaceLongPress = false
@@ -705,13 +677,6 @@ class VoiceInputDelegate(override val di: DI) :
         latestStableLen = 0
         if (clearComposing) {
             clearVoiceComposingIfActive()
-        }
-    }
-
-    private fun releaseRecorderAsync(target: VoiceRecorder?) {
-        if (target == null) return
-        service.lifecycleScope.launch(Dispatchers.IO) {
-            target.stopAndRelease()
         }
     }
 

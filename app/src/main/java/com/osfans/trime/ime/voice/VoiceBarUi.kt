@@ -28,6 +28,7 @@ import androidx.core.view.isVisible
 import com.osfans.trime.R
 import com.osfans.trime.data.theme.ThemeScope
 import com.osfans.trime.util.rippleDrawable
+import io.voicebridge.core.VoiceBridgeTextUtils
 import splitties.dimensions.dp
 import splitties.views.dsl.core.Ui
 import splitties.views.dsl.core.add
@@ -353,7 +354,7 @@ class VoiceBarUi(
         }
 
         statusTextView.ellipsize = TextUtils.TruncateAt.START
-        val split = VoiceProtocol.splitTextByStableLen(state.latestText, state.latestStableLen)
+        val split = VoiceBridgeTextUtils.splitTextByStableLen(state.latestText, state.latestStableLen)
         val ssb = SpannableStringBuilder()
         val prefix = "$duration · "
         ssb.append(prefix)

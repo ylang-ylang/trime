@@ -155,6 +155,7 @@ dependencies {
     implementation(libs.kaml)
     implementation(libs.storageaccess)
     implementation(libs.okhttp)
+    implementation(libs.voice.bridge.android)
     implementation(libs.splitties.bitflags)
     implementation(libs.splitties.systemservices)
     implementation(libs.splitties.views.dsl)
