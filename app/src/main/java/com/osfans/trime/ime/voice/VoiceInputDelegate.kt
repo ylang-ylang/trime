@@ -249,6 +249,7 @@ class VoiceInputDelegate(
         if (isActive) {
             commitInterimIfPresentAndDismiss()
         }
+        TrimeVoiceBridge.flushPendingHotwords()
     }
 
     fun cleanup() {
@@ -315,7 +316,7 @@ class VoiceInputDelegate(
         cancelFinalizingBarDelay()
         voiceComposingActive = false
         if (textToCommit.isNotBlank()) {
-            service.commitText(textToCommit)
+            service.commitText(textToCommit, fromVoice = true)
         }
         stopAndResetSession(clearComposing = false)
         exitToIdle()
@@ -545,7 +546,7 @@ class VoiceInputDelegate(
             latestText = ""
             latestStableLen = 0
             voiceComposingActive = false
-            service.commitText(trimmed)
+            service.commitText(trimmed, fromVoice = true)
             exitToIdle()
         } else {
             clearVoiceComposingIfActive()

@@ -49,6 +49,8 @@ import com.osfans.trime.data.theme.ThemeManager
 import com.osfans.trime.data.theme.ThemeScope
 import com.osfans.trime.ime.composition.CandidatesView
 import com.osfans.trime.ime.keyboard.InputFeedbackManager
+import com.osfans.trime.ime.voice.TrimeVoiceBridge
+import com.osfans.trime.ime.voice.VoiceInputPrivacyGuard
 import com.osfans.trime.receiver.RimeIntentReceiver
 import com.osfans.trime.util.any
 import com.osfans.trime.util.findSectionFrom
@@ -658,7 +660,10 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
         InputFeedbackManager.finishInput()
     }
 
-    fun commitText(text: String) {
+    fun commitText(
+        text: String,
+        fromVoice: Boolean = false,
+    ) {
         val ic = currentInputConnection ?: return
 
         // when composing text equals commit content, finish composing text as-is
@@ -670,6 +675,9 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
         lastCommittedText = text
         composingText = ""
         InputFeedbackManager.textCommitSpeak(text)
+        if (!fromVoice && text.isNotBlank() && !VoiceInputPrivacyGuard.isSensitiveEditor(currentInputEditorInfo)) {
+            TrimeVoiceBridge.recordTypedText(text)
+        }
     }
 
     /**

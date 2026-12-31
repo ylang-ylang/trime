@@ -5,6 +5,7 @@
 
 package com.osfans.trime.ime.voice
 
+import com.osfans.trime.TrimeApplication
 import com.osfans.trime.data.prefs.AppPrefs
 import io.voicebridge.android.VoiceBridgeClient
 import io.voicebridge.core.BridgeLogger
@@ -67,5 +68,21 @@ object TrimeVoiceBridge {
             transport = VoiceBridgeTransport(logger = timberLogger),
             logger = timberLogger,
         )
+    }
+
+    fun recordTypedText(
+        text: String,
+        corrected: Boolean = false,
+    ) {
+        if (text.isBlank()) return
+        if (TrimeApplication.getInstance().isDirectBootMode) return
+        if (AppPrefs.defaultInstance().voice.apiToken.getValue().isBlank()) return
+        client.recordTypedText(text, corrected = corrected)
+    }
+
+    fun flushPendingHotwords() {
+        if (TrimeApplication.getInstance().isDirectBootMode) return
+        if (AppPrefs.defaultInstance().voice.apiToken.getValue().isBlank()) return
+        client.flushPendingHotwords()
     }
 }
