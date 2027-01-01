@@ -114,13 +114,54 @@ object RimeDaemon {
 
     private var restartId = 0
 
+    private val deployNotificationHandler =
+        DeployNotificationHandler(
+            showProgress = { DeployNotification.showProgress() },
+            showSuccess = { DeployNotification.showSuccess() },
+            showFailure = { trace ->
+                val intent =
+                    Intent(appContext, LogActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                        putExtra(LogActivity.FROM_DEPLOY, true)
+                        if (trace.isNotEmpty()) {
+                            putExtra(LogActivity.DEPLOY_FAILURE_TRACE, trace)
+                        }
+                    }
+                val pendingIntent =
+                    PendingIntent.getActivity(
+                        appContext,
+                        0,
+                        intent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                DeployNotification.showFailure(pendingIntent)
+            },
+            clearLogcat = {
+                withContext(Dispatchers.IO) {
+                    subprocess("logcat", "--clear")
+                }
+            },
+            readFailureLog = {
+                withContext(Dispatchers.IO) {
+                    subprocess("logcat", "-v", "brief", "-s", "rime.trime:W", "-d").readText()
+                }
+            },
+            onWarning = { message, cause ->
+                Timber.w(cause, message)
+            },
+        )
+
+    private val deployMessageHandler: (RimeMessage<*>) -> Unit = { message ->
+        if (message is RimeMessage.DeployMessage) {
+            deployNotificationHandler.enqueue(message)
+        }
+    }
+
     init {
         DeployNotification.ensureChannel()
-        TrimeApplication.getInstance().coroutineScope.launch {
-            realRime.messageFlow.collect {
-                handleRimeMessage(it)
-            }
-        }
+        runCatching { DeployNotification.cancel() }
+        Rime.registerRimeMessageHandler(deployMessageHandler)
+        deployNotificationHandler.start(TrimeApplication.getInstance().coroutineScope)
     }
 
     private inline fun sendNotification(
@@ -161,40 +202,5 @@ object RimeDaemon {
 
     fun stopRime() {
         realRime.finalize()
-    }
-
-    private suspend fun handleRimeMessage(it: RimeMessage<*>) {
-        if (it is RimeMessage.DeployMessage) {
-            when (it.data) {
-                RimeMessage.DeployMessage.State.Start -> {
-                    DeployNotification.showProgress()
-                    withContext(Dispatchers.IO) { subprocess("logcat", "--clear") }
-                }
-
-                RimeMessage.DeployMessage.State.Success -> {
-                    DeployNotification.showSuccess()
-                }
-
-                RimeMessage.DeployMessage.State.Failure -> {
-                    val intent =
-                        Intent(appContext, LogActivity::class.java).apply {
-                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-                            val log =
-                                subprocess("logcat", "-v", "brief", "-s", "rime.trime:W", "-d")
-                                    .readText()
-                            putExtra(LogActivity.FROM_DEPLOY, true)
-                            putExtra(LogActivity.DEPLOY_FAILURE_TRACE, log)
-                        }
-                    val pendingIntent =
-                        PendingIntent.getActivity(
-                            appContext,
-                            0,
-                            intent,
-                            PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE,
-                        )
-                    DeployNotification.showFailure(pendingIntent)
-                }
-            }
-        }
     }
 }

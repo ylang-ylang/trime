@@ -601,12 +601,11 @@ class Rime :
             messageFlow_.tryEmit(message)
         }
 
-        private fun registerRimeMessageHandler(handler: (RimeMessage<*>) -> Unit) {
-            if (rimeMessageHandlers.contains(handler)) return
-            rimeMessageHandlers.add(handler)
+        internal fun registerRimeMessageHandler(handler: (RimeMessage<*>) -> Unit) {
+            rimeMessageHandlers.addIfAbsent(handler)
         }
 
-        private fun unregisterRimeMessageHandler(handler: (RimeMessage<*>) -> Unit) {
+        internal fun unregisterRimeMessageHandler(handler: (RimeMessage<*>) -> Unit) {
             rimeMessageHandlers.remove(handler)
         }
     }

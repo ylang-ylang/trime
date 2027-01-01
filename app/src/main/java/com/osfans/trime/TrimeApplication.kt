@@ -25,6 +25,7 @@ import com.osfans.trime.data.theme.ColorManager
 import com.osfans.trime.data.theme.ThemeManager
 import com.osfans.trime.receiver.RimeIntentReceiver
 import com.osfans.trime.ui.main.LogActivity
+import com.osfans.trime.util.DeployNotification
 import com.osfans.trime.util.isNightMode
 import com.osfans.trime.worker.BackgroundSyncWork
 import kotlinx.coroutines.CoroutineName
@@ -56,6 +57,7 @@ class TrimeApplication : Application() {
                 // try to shutdown rime gracefully
                 RimeDaemon.stopRime()
             }
+            runCatching { DeployNotification.cancel() }
             exitProcess(0)
         }
     }
@@ -101,6 +103,7 @@ class TrimeApplication : Application() {
 
         if (!BuildConfig.DEBUG) {
             Thread.setDefaultUncaughtExceptionHandler { _, e ->
+                runCatching { DeployNotification.cancel() }
                 val crashTime = System.currentTimeMillis()
                 val sharedPrefs = PreferenceManager.getDefaultSharedPreferences(ctx)
                 val lastCrashTimePrefKey = "last_crash_time"
@@ -132,6 +135,8 @@ class TrimeApplication : Application() {
             }
         }
         instance = this
+        // A freshly started process cannot still be running a previous process's deploy.
+        runCatching { DeployNotification.cancel() }
         try {
             if (BuildConfig.DEBUG) {
                 Timber.plant(
